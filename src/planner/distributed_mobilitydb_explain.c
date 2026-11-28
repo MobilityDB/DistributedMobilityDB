@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -57,7 +59,7 @@ static void ExplainWorkerPlan(PlannedStmt *plannedstmt, DestReceiver *dest, Expl
 static void InitializeDistributedQueryExplain(DistributedQueryExplain *distributedQueryExplain,
                                               ExplainState *es, const char *queryString);
 static void ExplainQueryType(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es);
-static char * getQueryType(List *strategies, bool hasWhereClause);
+static char * getQueryType(List *strategies, bool hasWhereClause, bool hasReferenceTableJoin);
 static void ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es,
                                     int cursorOptions, IntoClause *into, ParamListInfo params,
                                     QueryEnvironment *queryEnv);
@@ -284,17 +286,39 @@ InitializeDistributedQueryExplain(DistributedQueryExplain *distributedQueryExpla
 static void ExplainQueryType(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es)
 {
     StringInfo temp = makeStringInfo();
-    appendStringInfo(temp, "(Query Type: %s)", getQueryType(distPlan->strategies, distPlan->hasWhereClause));
+    bool hasReferenceTableJoin = distPlan->tablesList != NULL && distPlan->tablesList->refCount > 0;
+    appendStringInfo(temp, "(Query Type: %s)",
+                     getQueryType(distPlan->strategies, distPlan->hasWhereClause, hasReferenceTableJoin));
     ExplainPropertyText("Distributed Spatiotemporal Planner", temp->data, es);
 }
 
-/* getQueryType renders the combination of chosen strategies as a short human-readable label. */
-static char * getQueryType(List *strategies, bool hasWhereClause)
+/*
+ * getQueryType renders the combination of chosen strategies as a short
+ * human-readable label.
+ *
+ * hasReferenceTableJoin distinguishes PredicatePushDown's two distinct
+ * shapes (distributed_mobilitydb_planner.c's ProcessPredicateClause adds
+ * this same strategy for both): a genuine single-table spatiotemporal
+ * range/window query (e.g. "WHERE t.trip && stbox(<bbox>, <tstzspan>)",
+ * no join at all) vs. a single spatiotemporal table joined against a
+ * reference table on an intersection/distance predicate (e.g. BerlinMOD
+ * Q4's "trips t, vehicles_ref v, points_ref p WHERE ... AND
+ * ST_Intersects(...)") -- the former is labeled "Range Query", the latter
+ * "Broadcast Join" (both per explicit request): a reference table is
+ * fully replicated ("broadcast") to every node, so this predicate is
+ * pushed down and evaluated locally against each tile's own copy with no
+ * reshuffle needed -- the standard distributed-systems name for exactly
+ * this join pattern. Not the same thing as the existing "Range" label
+ * above (TileScanRebalancer -- an actual tile-rebalance, a different
+ * strategy entirely).
+ */
+static char * getQueryType(List *strategies, bool hasWhereClause, bool hasReferenceTableJoin)
 {
     ListCell *cell = NULL;
     bool colocated = false;
     bool range = false;
     bool knn = false;
+    bool predicatePushDown = false;
     foreach(cell, strategies)
     {
         StrategyType strategy = (StrategyType)lfirst_int(cell);
@@ -306,6 +330,8 @@ static char * getQueryType(List *strategies, bool hasWhereClause)
             range = true;
         else if (strategy == KNN)
             knn = true;
+        else if (strategy == PredicatePushDown)
+            predicatePushDown = true;
     }
     if (colocated && range)
         return "Colocated - Range";
@@ -317,6 +343,10 @@ static char * getQueryType(List *strategies, bool hasWhereClause)
         return "Range";
     else if (knn)
         return "Knn";
+    else if (predicatePushDown && !hasReferenceTableJoin)
+        return "Range Query";
+    else if (predicatePushDown && hasReferenceTableJoin)
+        return "Broadcast Join";
     else if (hasWhereClause)
         return "Filtered Scan";
     else
