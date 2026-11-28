@@ -296,16 +296,31 @@ ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
  * bails out (falls back to the pre-existing per-fragment-pushdown
  * behavior) in that case.
  *
- * Deliberately scoped to a single table with no join, and a target list
- * made up solely of bare distributed-function calls (plus, optionally, an
- * explicit groupCol reference) over that table's own spatiotemporal
- * column: that covers a bare distributed-function call over any
- * distributed table without the complexity of a general
- * arbitrary-target-list/join rewrite. Returns NULL when there's nothing to
- * rewrite (not a single-table query, table isn't segmented, no groupCol on
- * record, the target list isn't purely bare distfunc calls over that
- * column, or the query has no textual " from " to anchor on) -- the caller
- * should keep using the original query_string in that case.
+ * Scoped to exactly one shape-segmented spatiotemporal table, optionally
+ * joined against any number of Citus REFERENCE tables (fully replicated
+ * onto every node, e.g. `trips_6t JOIN vehicles_ref ON ...`) -- not a
+ * second genuinely-distributed/segmented table, which needs real
+ * cross-table reshuffling this rewrite doesn't do. A reference table's own
+ * data is identical on every one of the segmented table's tiles regardless of which fragment
+ * produced a given output row, so joining one in doesn't reintroduce the
+ * fragmentation problem this rewrite exists to fix -- the original FROM/
+ * WHERE text (including that join and any predicate against the reference
+ * table, e.g. `eIntersects(t.Trip, p.Geom)`) is carried through into the
+ * rewritten query completely unchanged, only the SELECT list and trailing
+ * clauses are touched. The target list itself must still be made up solely
+ * of bare distributed-function calls over the segmented table's own
+ * spatiotemporal column (plus, optionally, a plain reference to that
+ * table's own groupCol, OR to any column of a joined reference table --
+ * TargetEntryReferencesSafePassthroughColumn is what tells those apart from
+ * an unsafe reference). Any *other* plain column reference, or any other
+ * kind of second table, isn't something this rewrite knows how to handle
+ * safely, so it still bails out (falls back to the pre-existing
+ * per-fragment-pushdown behavior) in that case. Returns NULL when there's
+ * nothing to rewrite (no segmented spatiotemporal table found, more than
+ * one found, a joined table that isn't a genuine reference table, no
+ * groupCol on record, the target list isn't purely bare distfunc calls/safe
+ * passthrough columns, or the query has no textual " from " to anchor on)
+ * -- the caller should keep using the original query_string in that case.
  */
 extern char *
 RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirelations *tablesList,
@@ -316,10 +331,18 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
 
     /*
      * tablesList->tables holds Rte wrappers (see general/rte.h), tagged by
-     * RteType, not STMultirelation directly -- a plain Citus table or a
-     * local (non-distributed) table produces the very same list shape.
-     * Only STRte actually wraps an STMultirelation with tiling catalog
-     * info; anything else has nothing for this rewrite to key off.
+     * RteType. Exactly one STRte -- the shape-segmented spatiotemporal
+     * table this rewrite recombines -- is required; every OTHER table in
+     * the query must be a genuinely-replicated Citus reference table
+     * (CitusRte, partitionMethod not hash/range -- same test
+     * ExplainDistributedTables (query_parameters.c) uses to identify one).
+     * A reference table is broadcast identically onto every one of the
+     * segmented table's own tiles, so joining against one doesn't
+     * reintroduce the fragmentation problem this rewrite exists to fix;
+     * any OTHER kind of second table -- a second STRte (ambiguous which
+     * one a bare call refers to), a genuinely hash/range-distributed
+     * CitusRte, or a plain LocalRte -- needs handling this rewrite doesn't
+     * have, so this still bails out rather than risk silently mishandling it.
      */
     STMultirelation *table = NULL;
     List *referenceTableRelids = NIL;
@@ -412,15 +435,19 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
             continue;
 
         /*
-         * A plain reference to the table's own group column, projected
+         * A plain reference to a "safe passthrough" column -- table's own
+         * groupCol, or any column of a joined reference table -- projected
          * explicitly alongside a distributed-function call rather than
-         * relying on some implicit projection, is passed through as-is
-         * -- GROUP BY doesn't require its key to be projected at all, so
-         * this rewrite never adds groupCol to the SELECT list on its own;
-         * it only appears in the output if the caller's own target list
+         * relying on some implicit projection, is passed through as-is.
+         * GROUP BY doesn't require its key to be projected at all, so this
+         * rewrite never adds groupCol to the SELECT list on its own; it
+         * only appears in the output if the caller's own target list
          * already asked for it, in whatever position/alias they used. Any
          * *other* plain column reference isn't something this rewrite
-         * knows how to group by safely, so it bails out.
+         * knows how to handle safely, so it bails out. Table-qualified in
+         * the rebuilt SELECT list (unlike groupCol's old unqualified
+         * emission) to stay unambiguous now that a reference-table join can
+         * put more than one table in scope.
          */
         if (IsA(targetEntry->expr, Var))
         {
@@ -558,13 +585,13 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
     size_t fromOffset = fromKeyword - lowered;
 
     /*
-     * ORDER BY/HAVING can reference the *original*, un-rewritten expression
-     * (e.g. "ORDER BY length(trip)"), which would need the same rewriting
+     * HAVING can reference the *original*, un-rewritten expression (e.g.
+     * "HAVING length(trip) > 100"), which would need the same rewriting
      * treatment as the SELECT list to remain valid against the new GROUP
      * BY -- safer to bail out and let the caller fall back to the
      * pre-existing (imperfect but non-erroring) per-fragment pushdown than
      * to risk emitting broken or silently-wrong SQL by trying to patch an
-     * arbitrary ORDER BY/HAVING expression via text substitution.
+     * arbitrary HAVING expression via text substitution.
      */
     char *loweredTail = lowered + fromOffset;
     if (FindKeywordToken(loweredTail, "having") != NULL)
@@ -591,10 +618,15 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
     /*
      * LIMIT/OFFSET don't reference columns, so relocating them is safe:
      * GROUP BY must come before them, not after -- find the earliest of
-     * the two (if any) in the tail and split there, so the rewritten query
-     * becomes "... FROM ... WHERE ... GROUP BY groupcol LIMIT/OFFSET ..."
-     * instead of appending GROUP BY unconditionally at the very end, which
-     * produced invalid SQL ("... LIMIT 2 GROUP BY tripid" -> syntax error).
+     * the two (if any) and split there, so the rewritten query becomes
+     * "... FROM ... WHERE ... GROUP BY groupcol [ORDER BY ...] LIMIT/OFFSET
+     * ..." (valid SQL clause order) instead of appending GROUP BY
+     * unconditionally at the very end, which produced invalid SQL ("...
+     * LIMIT 2 GROUP BY tripid" -> syntax error). When ORDER BY is present
+     * (and already confirmed safe above), LIMIT/OFFSET is searched only
+     * AFTER it, and the ORDER BY clause itself is extracted as its own
+     * piece so it can be repositioned after GROUP BY but before LIMIT/
+     * OFFSET, exactly where valid SQL requires it.
      */
     const char *boundaryMarkers[] = { "limit", "offset" };
     char *core;
