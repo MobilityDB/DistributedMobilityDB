@@ -656,7 +656,14 @@ BuildSelfTilingScanQueryText(PlanTask *plan, char *query_string, float distance,
      * the wrong, nested WHERE clause regardless of whether the
      * prefilter rewrite ran. */
     char *loweredForSplice = toLower(query_string);
-    char *topLevelWhere = FindTopLevelKeywordToken(loweredForSplice, "where");
+    /* Prefer the WHERE of the query level that actually declares the join
+     * (e.g. inside a CTE, BerlinMOD Q10), falling back to the top-level
+     * WHERE as before. */
+    char *topLevelWhere = FindWhereOfRelationLevel(loweredForSplice,
+                                                   get_rel_name(plan->tbl1->catalogTableInfo.table_oid),
+                                                   plan->tbl1->alias->aliasname);
+    if (topLevelWhere == NULL)
+        topLevelWhere = FindTopLevelKeywordToken(loweredForSplice, "where");
     if (topLevelWhere == NULL)
         return query_string;
     size_t whereOffset = topLevelWhere - loweredForSplice;
