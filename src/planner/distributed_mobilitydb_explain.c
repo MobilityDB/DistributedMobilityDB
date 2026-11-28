@@ -523,8 +523,33 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
      * stale, printing "DISTINCT ON" over a plan that was actually a
      * HashAggregate/GROUP BY the whole time.
      */
-    appendStringInfo(es->str, "Combine per-tile fragments (GROUP BY %s):\n", table->catalogTableInfo.groupCol);
+    appendStringInfoString(es->str, "Combine per-tile fragments:\n");
     es->indent += indent_group;
+
+    /*
+     * Restates each recombined function's own worker/combiner/final
+     * configuration right here, next to the actual combine step in the
+     * Query Plan itself -- not just up in the Query Parameters summary
+     * above (segmentedRewriteExplainNotes is the same data both places
+     * read from). Someone reading top-to-bottom through the *plan*
+     * shouldn't have to scroll back up to the parameters section to see
+     * which op is doing the combining they're looking at right here.
+     */
+    if (distPlan->segmentedRewriteExplainNotes != NULL)
+    {
+        appendStringInfoSpaces(es->str, es->indent * indent_group);
+        appendStringInfo(es->str, "Using:\n");
+        es->indent += indent_group;
+        char *planNotes = pstrdup(distPlan->segmentedRewriteExplainNotes);
+        char *planNoteLine = strtok(planNotes, "\n");
+        while (planNoteLine != NULL)
+        {
+            appendStringInfoSpaces(es->str, es->indent * indent_group);
+            appendStringInfo(es->str, "%s\n", planNoteLine);
+            planNoteLine = strtok(NULL, "\n");
+        }
+        es->indent -= indent_group;
+    }
 
     /*
      * Capture Citus' own explain into a throwaway ExplainState (copying
