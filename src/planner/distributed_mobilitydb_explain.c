@@ -417,12 +417,50 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
                         int cursorOptions, IntoClause *into, ParamListInfo params,
                         QueryEnvironment *queryEnv)
 {
-    Rte *rteNode = (Rte *) linitial(distPlan->tablesList->tables);
-    STMultirelation *table = (STMultirelation *) rteNode->rte;
+    /*
+     * Find the STRte entry explicitly rather than assuming linitial() is
+     * it -- true as long as RewriteSegmentedDistFuncCalls only ever saw a
+     * single-table tablesList, but that assumption broke once it started
+     * accepting a segmented table joined against reference table(s) too
+     * (query_semantics.c): a query that lists its reference table(s)
+     * before the segmented one in FROM (e.g. "FROM vehicles_ref v,
+     * trips_6t t") puts a CitusRteNode at tablesList->tables' own head
+     * instead, which linitial()+blind-cast would have silently
+     * type-punned as an STMultirelation.
+     */
+    STMultirelation *table = NULL;
+    ListCell *rteCell;
+    foreach(rteCell, distPlan->tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(rteCell);
+        if (rteNode->RteType == STRte)
+        {
+            table = (STMultirelation *) rteNode->rte;
+            break;
+        }
+    }
     int indent_group = 2;
 
     ExplainOpenGroup("DistributedQueryExplain", "Distributed Query", true, es);
-    ExplainPropertyText("Distributed Spatiotemporal Planner", "(Query Type: Segmented Distributed Function)", es);
+    /*
+     * "Broadcast Join" label only when a reference table is actually
+     * joined in (tablesList->length > 1 -- the segmented table plus at
+     * least one reference table, see RewriteSegmentedDistFuncCalls's own
+     * comment) -- same term and same reasoning as getQueryType's own
+     * PredicatePushDown-with-a-reference-table case above (BerlinMOD Q4):
+     * a reference table is fully replicated ("broadcast") to every node,
+     * so the rewritten query's own FROM/WHERE/join text is carried through
+     * unchanged and evaluated locally against each tile's own copy, no
+     * reshuffle needed. Previously read "Push Down Scan"; renamed to match
+     * per explicit request, for consistency with the same join pattern's
+     * label elsewhere in this file. The plain single-table case (no join
+     * at all) keeps its own separate, unchanged label -- there's no join
+     * to name there at all, it's just the one recombination.
+     */
+    const char *queryTypeLabel = distPlan->tablesList->length > 1
+        ? "(Query Type: Broadcast Join)"
+        : "(Query Type: Segmented Distributed Function)";
+    ExplainPropertyText("Distributed Spatiotemporal Planner", queryTypeLabel, es);
 
     ExplainOpenGroup("QueryParameters", "Query Parameters", true, es);
     appendStringInfoSpaces(es->str, es->indent * indent_group);
