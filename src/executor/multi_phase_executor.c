@@ -81,6 +81,8 @@ static char *StripOrderByAliasQualifiers(char *orderByText, Query *parse);
 static char *BuildPositionalOrderBy(Query *parse, const char *orderByText);
 static char *FindEarliestSortModifier(const char *chunk);
 static char *StripTrailingOrderBy(const char *queryText);
+static char *GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
+static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
 
 
 
@@ -2033,6 +2035,67 @@ StripTrailingOrderBy(const char *queryText)
         result[offset] = '\0';
     }
     return result;
+}
+
+/*
+ * GroupColForRelid returns the row identifier column
+ * (pg_dist_spatiotemporal_tables.groupcol) recorded for relid among the
+ * query's spatiotemporal (STRte) tables, or NULL if relid isn't one of them
+ * or has no identifier on record.
+ */
+static char *
+GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid)
+{
+    ListCell *tblCell;
+    if (distPlan->tablesList == NULL)
+        return NULL;
+    foreach(tblCell, distPlan->tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(tblCell);
+        if (rteNode->RteType != STRte)
+            continue;
+        STMultirelation *table = (STMultirelation *) rteNode->rte;
+        if (table->catalogTableInfo.table_oid == relid)
+            return table->catalogTableInfo.groupCol;
+    }
+    return NULL;
+}
+
+/*
+ * SegmentedKeyList returns the row identifier of every table in the query,
+ * qualified by the query's own alias for it and given a unique output name
+ * ("t1.tripid AS dmdb_key_1, t2.tripid AS dmdb_key_2"), or NULL when that
+ * isn't possible for every range-table entry (not a plain table, not one
+ * of the query's spatiotemporal tables, or no identifier on record).
+ *
+ * Shape segmentation stores one original row as several pieces, possibly
+ * in several tiles, so a per-tile query can return the same original row
+ * (or, in a join, the same pair of rows) more than once. These identifiers,
+ * not the pieces themselves, are what tell two pieces of the same row
+ * apart from genuinely different rows.
+ */
+static char *
+SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan)
+{
+    StringInfo keys = makeStringInfo();
+    ListCell *rtCell;
+    int keyNumber = 0;
+    if (distPlan->query == NULL || distPlan->query->rtable == NIL)
+        return NULL;
+    foreach(rtCell, distPlan->query->rtable)
+    {
+        RangeTblEntry *rte = (RangeTblEntry *) lfirst(rtCell);
+        if (rte->rtekind != RTE_RELATION || rte->eref == NULL || rte->eref->aliasname == NULL)
+            return NULL;
+        char *groupCol = GroupColForRelid(distPlan, rte->relid);
+        if (groupCol == NULL)
+            return NULL;
+        if (keys->len > 0)
+            appendStringInfoString(keys, ", ");
+        appendStringInfo(keys, "%s.%s AS dmdb_key_%d", quote_identifier(rte->eref->aliasname),
+                         quote_identifier(groupCol), ++keyNumber);
+    }
+    return keyNumber > 0 ? keys->data : NULL;
 }
 
 /*
