@@ -29,6 +29,9 @@
 #include <tcop/tcopprot.h>
 #include <executor/spi.h>
 #include <utils/builtins.h>
+#include <distributed/citus_custom_scan.h>
+#include <distributed/multi_physical_planner.h>
+#include <distributed/deparse_shard_query.h>
 
 /* Var_Explain_Passthrough_Marker and Var_Same_Tile_Dispatch_Marker are
  * defined in distributed_mobilitydb_planner.h (included via this file's own
@@ -354,6 +357,49 @@ static char * getQueryType(List *strategies, bool hasWhereClause, bool hasRefere
 }
 
 /*
+ * GetRepresentativeWorkerQuery plans rewrittenQuery through Citus' own
+ * distributed_planner() (the same function this extension's own planner
+ * hook hands a segmented rewrite to for real execution -- see
+ * distributed_mobilitydb_planner.c) and returns the literal,
+ * shard-qualified SQL text of its FIRST task (TaskQueryString,
+ * deparse_shard_query.h) -- the actual query Citus sends to one worker,
+ * not an approximation reconstructed by this extension via text
+ * substitution. Every tile's own task differs only in which shard(s) it
+ * targets, not in shape, so one is representative of all -- matching the
+ * "Tasks Shown: One of N" convention Citus' own EXPLAIN already uses in
+ * the Query Plan section just below this. Returns NULL if the plan doesn't
+ * resolve to a genuine distributed CustomScan (shouldn't happen for a
+ * query that already reached this function, but this is EXPLAIN-only
+ * display -- falling back to omitting the line costs nothing, unlike
+ * risking a wrong guess).
+ *
+ * Deliberately plans a FRESH copy of rewrittenQuery rather than the same
+ * Query object CitusExplainOneQuery goes on to plan again just below --
+ * distributed_planner() (like most Postgres planner entry points)
+ * mutates its input Query in place, so sharing one Query object across
+ * two separate planning calls risks the second call seeing an
+ * already-mutated tree.
+ */
+static char *
+GetRepresentativeWorkerQuery(const char *rewrittenQueryString, int cursorOptions, ParamListInfo params)
+{
+    Query *queryForPlanning = ParseQueryString(rewrittenQueryString, NULL, 0);
+    PlannedStmt *plannedStmt = distributed_planner(queryForPlanning, rewrittenQueryString,
+                                                    cursorOptions, params);
+    CustomScan *customScan = FetchCitusCustomScanIfExists(plannedStmt->planTree);
+    if (customScan == NULL)
+        return NULL;
+
+    DistributedPlan *distributedPlan = GetDistributedPlan(customScan);
+    if (distributedPlan == NULL || distributedPlan->workerJob == NULL ||
+        distributedPlan->workerJob->taskList == NIL)
+        return NULL;
+
+    Task *firstTask = (Task *) linitial(distributedPlan->workerJob->taskList);
+    return TaskQueryString(firstTask);
+}
+
+/*
  * ExplainSegmentedRewrite prints a custom explain section for a query that
  * RewriteSegmentedDistFuncCalls turned into an explicit grouped aggregate
  * (see its own doc comment in query_semantics.c for why a bare
@@ -414,8 +460,14 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
         appendStringInfo(es->str, "Post processing functions: %s\n",
                          distPlan->segmentedRewritePostProcessingNotes);
     }
+    char *workerQueryText = GetRepresentativeWorkerQuery(distPlan->segmentedRewriteQuery, cursorOptions, params);
     appendStringInfoSpaces(es->str, es->indent * indent_group);
-    appendStringInfo(es->str, "Rewritten query: %s\n", distPlan->segmentedRewriteQuery);
+    if (workerQueryText != NULL)
+        appendStringInfo(es->str, "Worker query (representative, one of %d tile%s): %s\n",
+                         table->catalogTableInfo.numTiles, table->catalogTableInfo.numTiles == 1 ? "" : "s",
+                         workerQueryText);
+    else
+        appendStringInfo(es->str, "Worker query: (unavailable)\n");
     es->indent -= indent_group * 2;
     ExplainCloseGroup("QueryParameters", "Query Parameters", true, es);
 
