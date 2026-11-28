@@ -133,16 +133,18 @@ BEGIN
     -- vary a lot -- MobilityDB sequence(set) trajectories' instant count,
     -- or PostGIS linestrings/polygons' vertex count -- vs plain row count
     -- (tileNumShapes) for every other type, where each row already IS one
-    -- point/instant so there's nothing to distinguish. Previously this was
-    -- just `tiling.isMobilityDB`, which made a row-count-balanced split
-    -- the ONLY reachable outcome for any PostGIS geometry table --
-    -- including linestring/polygon, which vary in vertex count exactly
-    -- the way a trajectory varies in instant count -- and made
-    -- tilingGranularityDetection's own shape-based/point-based check
-    -- tautological for them (it re-tests the same row-count balance this
-    -- search had already solved for).
-    targetsPointCount := (tiling.isMobilityDB AND tiling.internaltype IN ('sequence', 'sequenceset'))
-        OR (NOT tiling.isMobilityDB AND tiling.internaltype IN ('linestring', 'polygon', 'multilinestring', 'multipolygon'));
+    -- point/instant so there's nothing to distinguish either way. Also
+    -- gated on tiling.granularity = 'point-based': an explicit request for
+    -- 'shape-based' on one of these same types means the split should
+    -- converge on row count instead, using the exact same bbox-overlap (&&)
+    -- convergence loop below, just counting rows instead of instants/
+    -- vertices per candidate box -- this keeps the boundary search
+    -- consistent with the "Get tile information" step further down, which
+    -- always counts actual per-tile rows/points via this same bbox-overlap
+    -- criterion, never a per-row representative point (e.g. centroid).
+    targetsPointCount := tiling.granularity = 'point-based' AND (
+        (tiling.isMobilityDB AND tiling.internaltype IN ('sequence', 'sequenceset'))
+        OR (NOT tiling.isMobilityDB AND tiling.internaltype IN ('linestring', 'polygon', 'multilinestring', 'multipolygon')));
     IF dim = 1 THEN
         timePeriod := tstzrange(t1,t2);
         startT := t1;
@@ -207,12 +209,16 @@ BEGIN
         --SELECT getBinVal(tableName, tiling , mobilitydb_bbox, postgis_bbox)
         --INTO binValue;
         IF tiling.isMobilityDB THEN
-            -- For sequence(set) types, the search targets (tileNumPoints) are counted in
-            -- instants, not rows: count the instants of each row clipped to the candidate
-            -- box instead of the row count, or the search can never converge (a row count
-            -- of at most a few thousand trips can never approach a per-tile instant target
-            -- derived from hundreds of thousands of GPS pings).
-            IF tiling.internaltype IN ('sequence', 'sequenceset') THEN
+            -- For sequence(set) types with granularity = 'point-based', the search
+            -- target (tileNumPoints) is counted in instants, not rows: count the
+            -- instants of each row clipped to the candidate box instead of the row
+            -- count, or the search can never converge (a row count of at most a few
+            -- thousand trips can never approach a per-tile instant target derived
+            -- from hundreds of thousands of GPS pings). Otherwise (granularity =
+            -- 'shape-based', or a type where each row already is one point) just
+            -- count rows overlapping the candidate box -- same bbox-overlap
+            -- criterion, counting shapes instead of instants.
+            IF tiling.internaltype IN ('sequence', 'sequenceset') AND targetsPointCount THEN
                 EXECUTE format('%s', concat('SELECT sum(numInstants(atStbox(',tiling.distCol,', ''', mobilitydb_bbox,'''::stbox))) FROM ',tableName,' ' ||
                                                                               'WHERE setsrid(',tiling.distCol,',',tiling.srid,') && ''', mobilitydb_bbox,'''::stbox '))
                     INTO binValue;
@@ -221,7 +227,7 @@ BEGIN
                                                                               'WHERE setsrid(',tiling.distCol,',',tiling.srid,') && ''', mobilitydb_bbox,'''::stbox '))
                     INTO binValue;
             END IF;
-        ELSIF tiling.internaltype IN ('linestring', 'polygon', 'multilinestring', 'multipolygon') THEN
+        ELSIF tiling.internaltype IN ('linestring', 'polygon', 'multilinestring', 'multipolygon') AND targetsPointCount THEN
             -- Mirrors the MobilityDB sequence(set) case above: count each
             -- row's own vertices clipped to the candidate box, not the row
             -- count, so the search actually converges toward a
@@ -304,7 +310,6 @@ BEGIN
     END LOOP;
 END;
 $$ LANGUAGE 'plpgsql' STRICT;
-
 
 CREATE OR REPLACE FUNCTION getBinVal(tableName text, tiling tiling, mobilitydb_bbox stbox, postgis_bbox geometry)
     RETURNS bigint AS $$
