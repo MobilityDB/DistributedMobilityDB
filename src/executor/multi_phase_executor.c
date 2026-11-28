@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -105,6 +107,13 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
     multiPhaseExecutor->tasks = NIL;
     strcpy((char *)distPlan->org_query_string,toLower((char *) distPlan->org_query_string));
 
+    /* dmdb.verbose_progress (off by default): gates the reshuffle/timing
+     * INFO messages below -- noise on every query for most users, but
+     * recoverable via `SET dmdb.verbose_progress = on` for anyone actually
+     * debugging reshuffle performance, rather than being gone for good. */
+    const char *verboseFlag = GetConfigOption("dmdb.verbose_progress", true, false);
+    bool verboseProgress = (verboseFlag != NULL && strcmp(verboseFlag, "on") == 0);
+
     /* dmdb.use_stbox_expr_prefilter: see InjectStboxIntersectionPrefilter's
      * comment. Applied here, once, on the original query text -- before any
      * strategy-specific task construction reads org_query_string -- so it
@@ -192,8 +201,9 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
             {
                 multiPhaseExecutor->tableCreated = true;
                 multiPhaseExecutor->dataReshuffled = true;
-                elog(INFO, "Reusing existing reshuffled table %s (base table %s row count unchanged)",
-                    reshuffledTableName, baseTableName);
+                if (verboseProgress)
+                    elog(INFO, "Reusing existing reshuffled table %s (base table %s row count unchanged)",
+                        reshuffledTableName, baseTableName);
             }
             else
             {
@@ -207,7 +217,8 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
                                                                               distPlan->reshuffledTable, explain);
                 INSTR_TIME_SET_CURRENT(phaseEnd);
                 INSTR_TIME_SUBTRACT(phaseEnd, phaseStart);
-                elog(INFO, "TIMING createReshuffledTable/ColocateRte: %.3f ms", INSTR_TIME_GET_MILLISEC(phaseEnd));
+                if (verboseProgress)
+                    elog(INFO, "TIMING createReshuffledTable/ColocateRte: %.3f ms", INSTR_TIME_GET_MILLISEC(phaseEnd));
                 if (multiPhaseExecutor->tableCreated)
                 {
                     if (!explain)
@@ -216,8 +227,9 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
                         ReshuffleData(distPlan->reshuffling_query, multiPhaseExecutor);
                         INSTR_TIME_SET_CURRENT(phaseEnd);
                         INSTR_TIME_SUBTRACT(phaseEnd, phaseStart);
-                        elog(INFO, "TIMING ReshuffleData (data copy INSERT): %.3f ms",
-                            INSTR_TIME_GET_MILLISEC(phaseEnd));
+                        if (verboseProgress)
+                            elog(INFO, "TIMING ReshuffleData (data copy INSERT): %.3f ms",
+                                INSTR_TIME_GET_MILLISEC(phaseEnd));
                         if (multiPhaseExecutor->dataReshuffled && OidIsValid(baseTableOid))
                             RecordReshuffleCache(baseTableOid, baseTableName, reshuffledTableName, cacheDistance);
                     }
@@ -225,7 +237,8 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
                     IndexReshuffledData(distPlan->reshuffledTable, multiPhaseExecutor);
                     INSTR_TIME_SET_CURRENT(phaseEnd);
                     INSTR_TIME_SUBTRACT(phaseEnd, phaseStart);
-                    elog(INFO, "TIMING IndexReshuffledData: %.3f ms", INSTR_TIME_GET_MILLISEC(phaseEnd));
+                    if (verboseProgress)
+                        elog(INFO, "TIMING IndexReshuffledData: %.3f ms", INSTR_TIME_GET_MILLISEC(phaseEnd));
                 }
             }
             if (multiPhaseExecutor->tableCreated)
@@ -254,8 +267,9 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
                 char *sameTileResultTable = FetchAsyncSameTileResult(sameTileQueryTextForFetch, distPlan->query);
                 INSTR_TIME_SET_CURRENT(fetchEnd);
                 INSTR_TIME_SUBTRACT(fetchEnd, fetchStart);
-                elog(INFO, "TIMING FetchAsyncSameTileResult (remaining same-tile wait + fetch): %.3f ms",
-                    INSTR_TIME_GET_MILLISEC(fetchEnd));
+                if (verboseProgress)
+                    elog(INFO, "TIMING FetchAsyncSameTileResult (remaining same-tile wait + fetch): %.3f ms",
+                        INSTR_TIME_GET_MILLISEC(fetchEnd));
                 ExecutorTask *sameTileTask = (ExecutorTask *) palloc0(sizeof(ExecutorTask));
                 sameTileTask->taskType = SelfTilingScan;
                 sameTileTask->taskQuery = makeStringInfo();
@@ -282,8 +296,9 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
                 DispatchSameTileQueryAsync(sameTileQueryTextForFetch);
                 INSTR_TIME_SET_CURRENT(dispatchEnd);
                 INSTR_TIME_SUBTRACT(dispatchEnd, dispatchStart);
-                elog(INFO, "TIMING DispatchSameTileQueryAsync (send only): %.3f ms",
-                    INSTR_TIME_GET_MILLISEC(dispatchEnd));
+                if (verboseProgress)
+                    elog(INFO, "TIMING DispatchSameTileQueryAsync (send only): %.3f ms",
+                        INSTR_TIME_GET_MILLISEC(dispatchEnd));
                 sameTileDispatchedAsync = true;
             }
             else
@@ -450,6 +465,16 @@ DropReshuffledTableIfExists(char * reshuffled_table)
     PushActiveSnapshot(GetTransactionSnapshot());
     StringInfo query = makeStringInfo();
     appendStringInfo(query, "DROP TABLE IF EXISTS %s.%s;", Var_Schema,reshuffled_table);
+    /* Suppress the standard "table ... does not exist, skipping" NOTICE --
+     * this DROP exists purely to clear out any stale reshuffled table left
+     * from a previous query before rebuilding it, so finding nothing there
+     * (e.g. the first NonColocation query ever run for a given table pair)
+     * is the expected, common case, not something worth surfacing to the
+     * client. GUC_ACTION_LOCAL scopes this to the current transaction,
+     * reverting automatically at the CommitTransactionCommand() below --
+     * no manual restore needed. */
+    set_config_option("client_min_messages", "warning", PGC_SUSET, PGC_S_SESSION,
+                      GUC_ACTION_LOCAL, true, 0, false);
     ExecuteQueryViaSPI(query->data, SPI_OK_UTILITY);
     PopActiveSnapshot();
     CommitTransactionCommand();
