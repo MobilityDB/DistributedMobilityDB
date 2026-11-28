@@ -248,6 +248,34 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
     if (!catalog->segmentation || catalog->groupCol == NULL)
         return NULL;
 
+    /*
+     * groupColAlias qualifies catalog->groupCol in the constructed GROUP
+     * BY below with the segmented table's own query alias (e.g. "t" for
+     * "FROM trips_6t t") -- an unqualified groupCol name was fine when this
+     * rewrite only ever saw one table, but now that a reference-table join
+     * can put a second table in scope, an unqualified name risks
+     * "ambiguous column" if that reference table happens to have a
+     * same-named column of its own. Scans parse->rtable directly (not
+     * rteNode->alias from the loop above, which is RangeTblEntry->alias
+     * and NULL whenever the query gave this table no explicit alias) --
+     * eref->aliasname is always populated, defaulting to the bare table
+     * name in that case, consistent with every other qualification this
+     * function builds.
+     */
+    char *groupColAlias = NULL;
+    ListCell *rtableCell;
+    foreach(rtableCell, parse->rtable)
+    {
+        RangeTblEntry *candidateRte = (RangeTblEntry *) lfirst(rtableCell);
+        if (candidateRte->relid == catalog->table_oid)
+        {
+            groupColAlias = candidateRte->eref != NULL ? candidateRte->eref->aliasname : NULL;
+            break;
+        }
+    }
+    if (groupColAlias == NULL)
+        return NULL;
+
     StringInfo selectList = makeStringInfo();
     StringInfo explainNotes = makeStringInfo();
     List *postProcessingFuncNames = NIL;
@@ -440,8 +468,8 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
         last[--lastLen] = '\0';
 
     StringInfo newQuery = makeStringInfo();
-    appendStringInfo(newQuery, "select %s %s group by %s %s",
-                     selectList->data, core, catalog->groupCol, suffix);
+    appendStringInfo(newQuery, "select %s %s group by %s.%s %s",
+                     selectList->data, core, groupColAlias, catalog->groupCol, suffix);
     if (explainNotesOut != NULL)
         *explainNotesOut = explainNotes->data;
     if (postProcessingNotesOut != NULL && postProcessingFuncNames != NIL)
