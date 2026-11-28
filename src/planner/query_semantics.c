@@ -146,8 +146,15 @@ ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
     {
         Var *var = (Var *) arg;
         RangeTblEntry *rte = rt_fetch(var->varno, rtable);
+        /* relid checked explicitly, not just the column name -- once
+         * RewriteSegmentedDistFuncCalls allowed a reference-table join
+         * alongside catalog's own table (see that function's own comment),
+         * a bare call over a JOINED table's own same-named column (e.g. a
+         * reference table that also happens to have a "trip" column) would
+         * otherwise be misidentified as a call over catalog's distCol. */
         char *argColName = get_attname(rte->relid, var->varattno, false);
-        if (argColName == NULL || strcasecmp(argColName, catalog->distCol) != 0)
+        if (rte->relid != catalog->table_oid ||
+            argColName == NULL || strcasecmp(argColName, catalog->distCol) != 0)
             return false;
 
         char *finalOp = LookupDistFuncFinalOp(funcName);
