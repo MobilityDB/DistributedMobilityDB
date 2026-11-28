@@ -36,6 +36,9 @@
 #include <executor/spi.h>
 #include <miscadmin.h>
 #include <nodes/nodeFuncs.h>
+#include <distributed/multi_logical_planner.h>
+#include <parser/parsetree.h>
+#include <utils/lsyscache.h>
 
 /* dmdb.parallel_same_tile_scan support: fixed dblink connection/temp table
  * names, see DispatchSameTileQueryAsync/FetchAsyncSameTileResult. */
@@ -55,6 +58,8 @@ static char *BuildSidePrefilterQueryText(PlanTask *plan, char *query_string, Que
 static bool HasStboxExpressionIndex(Oid relationId, const char *columnName);
 static bool HasTrajectoryExpressionIndex(Oid relationId, const char *columnName);
 static char *InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool explain);
+static bool FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
+                                         Const **outLiteral, Var **outColumnVar);
 static void DispatchSameTileQueryAsync(const char *queryText);
 static char *FetchAsyncSameTileResult(const char *queryText, Query *queryDesc);
 static bool StrategiesInclude(List *strategies, StrategyType type);
@@ -1029,6 +1034,74 @@ InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool ex
     appendStringInfo(result, "%s", prefix->data);
     appendStringInfo(result, "%s", query_string + spliceOffset + strlen("where"));
     return result->data;
+}
+
+/*
+ * FindSpatiotemporalRangeConst walks parsedQuery's own WHERE clause (via
+ * Citus' WhereClauseList, exactly like AnalyseCatalog in query_semantics.c
+ * already does to build that same, currently-unused CatalogFilter) looking
+ * for a bare two-arg intersection predicate where one side is a Var on a
+ * table registered in pg_dist_spatiotemporal_tables and the other is a
+ * folded Const -- precisely the shape Postgres' own constant-folding
+ * produces for something like "t.trip && stbox(ST_MakeEnvelope(...),
+ * '[...]'::tstzspan)" once every argument is itself a constant.
+ *
+ * Only ever returns the FIRST such conjunct found, true otherwise. A query
+ * with more than one candidate conjunct (e.g. two separate spatiotemporal
+ * predicates, or one on each side of a join) only ever gets this one tried
+ * -- matching this file's other narrow-scope rewrites, which all prefer
+ * "try the simple, common case, otherwise leave the query untouched" over
+ * exhaustively searching every possibility.
+ */
+static bool
+FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
+                             Const **outLiteral, Var **outColumnVar)
+{
+    List *whereClauseList = WhereClauseList(parsedQuery->jointree);
+    ListCell *clauseCell;
+    foreach(clauseCell, whereClauseList)
+    {
+        Node *clause = (Node *) lfirst(clauseCell);
+        Oid predicateOid;
+        List *predicateArgs;
+
+        if (!GetPredicateOidAndArgs(clause, &predicateOid, &predicateArgs))
+            continue;
+        if (!IsIntersectionOperation(predicateOid) || list_length(predicateArgs) != 2)
+            continue;
+
+        Node *arg1 = (Node *) linitial(predicateArgs);
+        Node *arg2 = (Node *) lsecond(predicateArgs);
+        Const *literal;
+        Node *columnArg;
+
+        if (IsA(arg1, Const))
+        {
+            literal = (Const *) arg1;
+            columnArg = arg2;
+        }
+        else if (IsA(arg2, Const))
+        {
+            literal = (Const *) arg2;
+            columnArg = arg1;
+        }
+        else
+            continue;
+
+        if (!IsA(columnArg, Var))
+            continue;
+
+        Var *columnVar = (Var *) columnArg;
+        RangeTblEntry *rte = rt_fetch(columnVar->varno, parsedQuery->rtable);
+        if (rte->rtekind != RTE_RELATION)
+            continue;
+
+        *outRte = rte;
+        *outLiteral = literal;
+        *outColumnVar = columnVar;
+        return true;
+    }
+    return false;
 }
 
 /*
