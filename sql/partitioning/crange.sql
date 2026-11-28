@@ -118,7 +118,14 @@ BEGIN
             tendVal := tmax(extent.mobilitydb_extent);
             timePeriod := tstzrange(tstartVal, tendVal);
             tile_numPoints := extent.numPoints / tiling.numTiles;
-            tile_numShapes := extent.numPoints / tiling.numTiles;
+            -- Was extent.numPoints here too (a copy-paste of the line
+            -- above) -- harmless as long as BinarySearch's own
+            -- targetsPointCount (search_in_dimensions.sql) always targeted
+            -- point count for MobilityDB sequence(set) tables regardless of
+            -- tiling.granularity; now that it's granularity-aware, an
+            -- explicit 'shape-based' request needs a correct row-count
+            -- target here.
+            tile_numShapes := extent.numShapes / tiling.numTiles;
             xstartVal := xmin(extent.mobilitydb_extent);
             xendVal := xmax(extent.mobilitydb_extent);
             ystartVal := ymin(extent.mobilitydb_extent);
