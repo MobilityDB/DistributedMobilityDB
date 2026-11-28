@@ -29,6 +29,7 @@
 #include <tcop/tcopprot.h>
 #include <executor/spi.h>
 #include <utils/builtins.h>
+#include <utils/guc.h>
 #include <distributed/citus_custom_scan.h>
 #include <distributed/multi_physical_planner.h>
 #include <distributed/deparse_shard_query.h>
@@ -1297,12 +1298,31 @@ ExplainOnHostingWorker(char *physicalQuery, TaskNode *taskNode)
         elog(ERROR, "Could not connect to database using SPI");
     }
 
+    /* dmdb.explain_raw_local_plan (off by default): the indented,
+     * Postgres-EXPLAIN-TEXT-style tree (RenderLocalPlanTree,
+     * sql/helper_functions/explain_visualization.sql) is what shows by
+     * default (flag unset or explicitly "off"); SET ... = on switches to
+     * the raw jsonb_pretty() JSON dump instead. (result::jsonb)->0->'Plan':
+     * result is EXPLAIN (FORMAT JSON)'s own output text, "[{\"Plan\":
+     * {...}}]" -- ->0 unwraps the single-element array FORMAT JSON always
+     * produces, ->'Plan' reaches the actual plan node RenderLocalPlanTree
+     * expects. */
+    const char *rawPlanFlag = GetConfigOption("dmdb.explain_raw_local_plan", true, false);
+    bool showRawJson = (rawPlanFlag != NULL && strcmp(rawPlanFlag, "on") == 0);
+
     StringInfo dispatchQuery = makeStringInfo();
-    appendStringInfo(dispatchQuery,
-                     "SELECT jsonb_pretty(result::jsonb) FROM run_command_on_workers(%s) "
-                     "WHERE nodename = %s AND nodeport = %d AND success",
-                     quote_literal_cstr(explainCommandText),
-                     quote_literal_cstr(targetNode), taskNode->port);
+    if (showRawJson)
+        appendStringInfo(dispatchQuery,
+                         "SELECT jsonb_pretty(result::jsonb) FROM run_command_on_workers(%s) "
+                         "WHERE nodename = %s AND nodeport = %d AND success",
+                         quote_literal_cstr(explainCommandText),
+                         quote_literal_cstr(targetNode), taskNode->port);
+    else
+        appendStringInfo(dispatchQuery,
+                         "SELECT RenderLocalPlanTree((result::jsonb)->0->'Plan') FROM run_command_on_workers(%s) "
+                         "WHERE nodename = %s AND nodeport = %d AND success",
+                         quote_literal_cstr(explainCommandText),
+                         quote_literal_cstr(targetNode), taskNode->port);
     spi_result = SPI_execute(dispatchQuery->data, true, 1);
 
     char *planText = NULL;
