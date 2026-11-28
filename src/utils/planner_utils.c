@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -17,6 +19,9 @@
 #include "utils/planner_utils.h"
 #include "utils/helper_functions.h"
 #include "catalog/pg_dist_spatiotemporal_dist_functions.h"
+#include <executor/spi.h>
+#include <utils/builtins.h>
+#include <utils/guc.h>
 
 /*
  * GetTilingSchemeInfo loads relationId's pg_dist_spatiotemporal_tables row
@@ -134,4 +139,117 @@ AddCatalogFilterInfo(STMultirelationCatalog tbl, CatalogFilter *catalogFilter, N
         catalogFilter->candidates = tbl.numTiles;
         catalogFilter->predicate = (Datum) predType;
     }
+}
+
+/*
+ * QueryDesignatorCandidateTiles asks pg_dist_spatiotemporal_tiles which of
+ * relationId's tiles literal (an stbox Const -- the constant side of a
+ * predicate like "t.trip && stbox(...)") could actually overlap, by running
+ * each tile's own stored mobdb_bbox through the identical && operator the
+ * tiles were built with in the first place (see BinarySearch in
+ * search_in_dimensions.sql) rather than reimplementing overlap math here --
+ * that keeps this in lockstep with however tile boundaries are actually
+ * defined, whatever that turns out to be.
+ *
+ * Two SPI queries against the same connection: the first resolves
+ * relationId's own pg_dist_spatiotemporal_tables row (its tile-key column
+ * name and total tile count -- also doubling as the "is this even a
+ * registered spatiotemporal table" check, since GetTilingSchemeInfo has no
+ * not-found guard of its own and would crash on a plain heap_deform_tuple(
+ * NULL, ...) here); only if that succeeds does the second query touch
+ * pg_dist_spatiotemporal_tiles at all. tileKeyColumn is copied out of
+ * SPI-owned memory into the caller's context before that second query runs
+ * -- otherwise the second SPI_execute() call is free to reuse/overwrite the
+ * first one's result memory, the same hazard GetSpatiotemporalCol's own
+ * comment (catalog/table_ops.c) documents for this same
+ * two-query-one-connection shape.
+ *
+ * Returns a palloc'd (caller-context) List of tile_key ints. *found is set
+ * to true only once a real answer was obtained (a genuinely empty list is a
+ * legitimate answer -- a predicate entirely outside the table's extent);
+ * left false means "couldn't determine anything here" (not an stbox
+ * constant, or relationId isn't a registered spatiotemporal table at all)
+ * -- callers should only act on the returned list when *found is true.
+ */
+extern List *
+QueryDesignatorCandidateTiles(Oid relationId, Const *literal, char **tileKeyColumn,
+                              int *totalTiles, bool *found)
+{
+    List *tileKeys = NIL;
+    MemoryContext callerContext = CurrentMemoryContext;
+    *found = false;
+    *tileKeyColumn = NULL;
+    *totalTiles = 0;
+
+    if (literal == NULL || literal->constisnull)
+        return NIL;
+
+    /* format_type_be over resolving "stbox"'s Oid through the parser -- a
+     * plain name comparison avoids depending on parser internals from this
+     * nested planner_hook/query-analysis position. */
+    if (strcmp(format_type_be(literal->consttype), "stbox") != 0)
+        return NIL;
+
+    char *literalText = DatumToString(literal->constvalue, literal->consttype);
+
+    int spi_result = SPI_connect();
+    if (spi_result != SPI_OK_CONNECT)
+        elog(ERROR, "Could not connect to database using SPI");
+
+    StringInfo tableQuery = makeStringInfo();
+    appendStringInfo(tableQuery, "SELECT id, tilekey, numtiles FROM %s WHERE tbloid = %u",
+                     Var_Dist_Tables, relationId);
+    spi_result = SPI_execute(tableQuery->data, true, 1);
+
+    int32 tableId = -1;
+    int32 numTilesVal = 0;
+    char *tileKeyColumnCopy = NULL;
+
+    if (spi_result == SPI_OK_SELECT && SPI_processed > 0)
+    {
+        bool isnull;
+        tableId = DatumGetInt32(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+        char *tileKeyText = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
+        numTilesVal = DatumGetInt32(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3, &isnull));
+
+        if (tileKeyText != NULL)
+        {
+            MemoryContext spiContext = MemoryContextSwitchTo(callerContext);
+            tileKeyColumnCopy = pstrdup(tileKeyText);
+            MemoryContextSwitchTo(spiContext);
+        }
+    }
+
+    if (tileKeyColumnCopy != NULL)
+    {
+        StringInfo tilesQuery = makeStringInfo();
+        appendStringInfo(tilesQuery,
+            "SELECT %s FROM %s WHERE table_id = %d AND %s && %s::stbox",
+            Var_Catalog_Tile_Key, Var_Table_Tiles, tableId,
+            Var_MobilityDB_BBOX, quote_literal_cstr(literalText));
+        spi_result = SPI_execute(tilesQuery->data, true, 0);
+
+        if (spi_result == SPI_OK_SELECT)
+        {
+            uint64 i;
+            MemoryContext spiContext = MemoryContextSwitchTo(callerContext);
+            for (i = 0; i < SPI_processed; i++)
+            {
+                bool tkIsNull;
+                Datum tkDatum = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &tkIsNull);
+                if (!tkIsNull)
+                    tileKeys = lappend_int(tileKeys, DatumGetInt32(tkDatum));
+            }
+            MemoryContextSwitchTo(spiContext);
+            *tileKeyColumn = tileKeyColumnCopy;
+            *totalTiles = numTilesVal;
+            *found = true;
+        }
+    }
+
+    spi_result = SPI_finish();
+    if (spi_result != SPI_OK_FINISH)
+        elog(ERROR, "Could not disconnect from database using SPI");
+
+    return tileKeys;
 }
