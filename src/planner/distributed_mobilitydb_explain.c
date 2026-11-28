@@ -711,6 +711,29 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
     foreach(cell, multiPhaseExecutor->tasks)
     {
         ExecutorTask *task = (ExecutorTask *) lfirst(cell);
+        /* Save/restore es->indent around each task, rather than trusting a
+         * fixed delta at the bottom of this loop (the previous "es->indent
+         * -= 5") to exactly cancel out whatever ExplainOneTask did to it --
+         * it doesn't: ExplainOneTask's successful (localPlanText != NULL)
+         * path no longer mutates es->indent at all (see its own comment),
+         * and its fallback path (ExplainWorkerPlan, used when the live
+         * per-tile dispatch fails) does "es->indent += 6" with no matching
+         * decrement, so the net drift after one task varies by which branch
+         * it took -- for a SINGLE-task query, the very next thing to happen
+         * is ExplainCloseGroup, whose own indent math never cared, so this
+         * went unnoticed; for a genuinely two-task query (Self Tiling Scan
+         * + Neighbor Scan both present, e.g. a self-join eDwithin query
+         * that needs both same-tile and reshuffled-neighbor matches --
+         * reproduced directly), the second task's own indent had already
+         * been driven so far off (originally negative, since appendStringInfoSpaces
+         * silently prints nothing for a negative count) that its entire
+         * "-> Neighbor Scan:" section rendered completely flush-left,
+         * looking structurally disconnected from the first task's own,
+         * correctly-indented "-> Self Tiling Scan:" section just above it.
+         * Saving/restoring here guarantees every task in the loop starts
+         * from the identical baseline regardless of how many tasks came
+         * before it or which internal branch each one took. */
+        int savedIndent = es->indent;
         appendStringInfoSpaces(es->str, es->indent * indent_group + 2);
         appendStringInfo(es->str, "-> %s:\n", DatumGetCString(GetTaskType(task)));
         appendStringInfoSpaces(es->str, es->indent * indent_group + 8);
@@ -720,7 +743,7 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
         appendStringInfoSpaces(es->str, es->indent * indent_group + 10);
         appendStringInfo(es->str, "-> Task:\n");
         ExplainOneTask(task, distPlan->reshuffled_table_base, es, indent_group);
-        es->indent -= 5;
+        es->indent = savedIndent;
     }
 }
 /*
