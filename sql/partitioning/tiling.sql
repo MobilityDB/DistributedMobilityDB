@@ -274,16 +274,16 @@ BEGIN
                        concat(table_name_out, '_', tiling.groupCol, '_btree_idx'), table_name_out, tiling.groupCol);
         RAISE INFO 'Run-time for indexing %:%', table_name_out, (clock_timestamp() - start_time);
     END IF;
-    -- IF EXISTS: only crange's point-based preprocessing creates this _temp
-    -- table; other methods' point-based support never creates it. Named
-    -- from staged_source (what actually got passed into crange_method
-    -- above, which builds the _temp table's name from whatever table_name_in
-    -- value it receives), not the original table_name_in parameter -- those
-    -- differ whenever staging actually ran, and dropping the wrong name here
-    -- would silently leave the real _temp table behind.
-    IF tiling.internaltype not in ('instant', 'point') and tiling.granularity = 'point-based' THEN
-        EXECUTE format('%s', concat('DROP TABLE IF EXISTS ', staged_source, '_temp'));
-    END IF;
+    -- crange_method's own point-based preprocessing used to explode
+    -- table_name_in into a one-row-per-point/instant "<staged_source>_temp"
+    -- table (create_temporary_points_table) -- see crange.sql's own comment
+    -- for why that step was removed entirely (pure overhead; every caller
+    -- that needs a point count already computes it directly against the
+    -- original table). This DROP TABLE IF EXISTS was leftover cleanup for
+    -- that now-gone table -- no tiling method builds it anymore, so this
+    -- always hit the IF EXISTS empty case, surfacing as a harmless but
+    -- confusing NOTICE (e.g. "table ... _temp does not exist, skipping") on
+    -- every point-based-granularity call.
     RAISE INFO 'Total elapsed time:%', (clock_timestamp() - temp_start_time);
     return true;
 END;
