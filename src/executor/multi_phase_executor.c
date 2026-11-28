@@ -60,6 +60,7 @@ static bool HasTrajectoryExpressionIndex(Oid relationId, const char *columnName)
 static char *InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool explain);
 static bool FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
                                          Const **outLiteral, Var **outColumnVar);
+static char *QueryDesignator(char *query_string, Query *parsedQuery, bool explain);
 static void DispatchSameTileQueryAsync(const char *queryText);
 static char *FetchAsyncSameTileResult(const char *queryText, Query *queryDesc);
 static bool StrategiesInclude(List *strategies, StrategyType type);
@@ -126,6 +127,13 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
      * the self-join Colocation path the other bbox-related GUCs are scoped
      * to. */
     distPlan->org_query_string = InjectStboxIntersectionPrefilter(
+        distPlan->org_query_string, distPlan->query, explain);
+
+    /* dmdb.use_query_designator: see QueryDesignator's own comment. Applied
+     * right after InjectStboxIntersectionPrefilter, same reasoning -- once,
+     * on the original query text, before any strategy reads it, so every
+     * strategy that ends up handling the query benefits. */
+    distPlan->org_query_string = QueryDesignator(
         distPlan->org_query_string, distPlan->query, explain);
 
     /* dmdb.parallel_same_tile_scan (debug/experimental, off by default):
@@ -1037,6 +1045,50 @@ InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool ex
 }
 
 /*
+ * QueryDesignator (dmdb.use_query_designator, off by default): narrows a
+ * query down to only the tiles its own spatiotemporal predicate can
+ * possibly match, instead of every tile in the table.
+ *
+ * Citus already prunes shards correctly given an equality/ANY predicate on
+ * a table's real distribution column -- confirmed directly: a manually
+ * added "tile_key = 1" filter only moved that one shard's own
+ * pg_stat_user_tables counters, out of 6, at real (non-EXPLAIN) execution.
+ * The actual gap is that nothing ever translates a spatiotemporal bbox
+ * predicate (e.g. "t.trip && stbox(...)") into that tile_key restriction in
+ * the first place. AddCatalogFilterInfo (utils/planner_utils.c) is this
+ * codebase's own acknowledged placeholder for exactly this ("Narrowing the
+ * candidate count below numTiles ... is left as future work"), but it only
+ * ever feeds an EXPLAIN display number, never the actual worker-bound query
+ * -- confirmed directly too: EXPLAIN always prints "Task Count: N"
+ * (task->catalog_filtered->candidates, which AddCatalogFilterInfo hardcodes
+ * to numTiles on every path) regardless of what real execution touches, so
+ * it isn't a trustworthy signal for whether pruning is happening either way
+ * -- this function doesn't touch that machinery at all, to avoid disturbing
+ * it; it works entirely by rewriting the query text sent to the worker,
+ * same as its sibling InjectStboxIntersectionPrefilter just above.
+ *
+ * FindSpatiotemporalRangeConst (below) does the actual WHERE-clause walk;
+ * QueryDesignatorCandidateTiles then asks the
+ * tiles catalog which tile_keys that literal could actually overlap, and,
+ * if that's a real (non-empty, strictly smaller than the table's own tile
+ * count) narrowing, splices "AND <alias>.<tileKeyCol> IN (...)" (a single
+ * candidate reads as "IN (1)") onto the query text -- purely additive, same
+ * splice mechanics as
+ * InjectStboxIntersectionPrefilter (prepend right after the top-level WHERE
+ * keyword) -- letting Citus' own already-correct distribution-column
+ * pruning take it from there.
+ *
+ * Deliberately narrow in scope, matching this file's other opt-in rewrites:
+ * only the plain "col && Const" (or "Const && col") shape is handled; only
+ * the first such conjunct found is acted on. A join, a self-join, a
+ * non-constant predicate, or a table this codebase doesn't recognize as
+ * spatiotemporal all leave the query untouched. A candidate list that comes
+ * back empty (predicate matches no tile at all) is also left untouched --
+ * that's for the real predicate to resolve correctly on its own rather than
+ * short-circuited here.
+ */
+
+/*
  * FindSpatiotemporalRangeConst walks parsedQuery's own WHERE clause (via
  * Citus' WhereClauseList, exactly like AnalyseCatalog in query_semantics.c
  * already does to build that same, currently-unused CatalogFilter) looking
@@ -1102,6 +1154,63 @@ FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
         return true;
     }
     return false;
+}
+
+static char *
+QueryDesignator(char *query_string, Query *parsedQuery, bool explain)
+{
+    if (explain)
+        return query_string;
+
+    const char *flag = GetConfigOption("dmdb.use_query_designator", true, false);
+    if (flag == NULL || strcmp(flag, "on") != 0)
+        return query_string;
+
+    if (parsedQuery == NULL || query_string == NULL)
+        return query_string;
+
+    RangeTblEntry *rte;
+    Const *literal;
+    Var *columnVar;
+    if (!FindSpatiotemporalRangeConst(parsedQuery, &rte, &literal, &columnVar))
+        return query_string;
+
+    char *tileKeyColumn = NULL;
+    int totalTiles = 0;
+    bool found = false;
+    List *tileKeys = QueryDesignatorCandidateTiles(rte->relid, literal, &tileKeyColumn,
+                                                    &totalTiles, &found);
+
+    if (!found || tileKeyColumn == NULL || totalTiles <= 0)
+        return query_string;
+    int candidateCount = list_length(tileKeys);
+    if (candidateCount == 0 || candidateCount >= totalTiles)
+        return query_string;
+
+    StringInfo restriction = makeStringInfo();
+    appendStringInfo(restriction, "%s.%s IN (", rte->eref->aliasname, tileKeyColumn);
+    ListCell *tileKeyCell;
+    bool first = true;
+    foreach(tileKeyCell, tileKeys)
+    {
+        if (!first)
+            appendStringInfoString(restriction, ", ");
+        appendStringInfo(restriction, "%d", lfirst_int(tileKeyCell));
+        first = false;
+    }
+    appendStringInfoString(restriction, ") AND ");
+
+    char *lowered = toLower(query_string);
+    char *topLevelWhere = FindTopLevelKeywordToken(lowered, "where");
+    if (topLevelWhere == NULL)
+        return query_string;
+    size_t spliceOffset = topLevelWhere - lowered;
+
+    StringInfo result = makeStringInfo();
+    appendBinaryStringInfo(result, query_string, spliceOffset);
+    appendStringInfo(result, "where %s", restriction->data);
+    appendStringInfo(result, "%s", query_string + spliceOffset + strlen("where"));
+    return result->data;
 }
 
 /*
