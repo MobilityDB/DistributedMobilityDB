@@ -72,6 +72,9 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
                              const char *queryString, ParamListInfo params, QueryEnvironment *queryEnv);
 static void ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group);
 static void ExplainOneTask(ExecutorTask *task, STMultirelation *base, ExplainState *es, int indent_group);
+static char * NormalizeWhitespace(const char *text);
+static void AppendFormattedQueryText(StringInfo str, int baseIndent, const char *label,
+                                     const char *query);
 static char * GetLocalQuery(char *query_string, Oid base, ExecTaskType taskType, int rand_tile);
 static char * GetPhysicalTileQuery(char *query_string, ExecTaskType taskType, int rand_tile,
                                    TaskNode *taskNode);
@@ -746,6 +749,138 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
         es->indent = savedIndent;
     }
 }
+
+/*
+ * NormalizeWhitespace returns a palloc'd copy of text with every run of
+ * whitespace (space/tab/newline/CR) collapsed to a single space, and
+ * leading/trailing whitespace trimmed. AppendFormattedQueryText's own
+ * clause-splitting needs this done FIRST: the query text it receives isn't
+ * always a clean single line this extension generated whole-cloth -- it's
+ * routinely built by splicing in verbatim substrings of whatever the user's
+ * OWN original query text looked like (see BuildSelfTilingScanQueryText and
+ * friends, which append the caller's own WHERE-clause text as-is), and a
+ * user who typed their query across multiple lines with their own leading
+ * indentation (e.g. this project's own BerlinMOD Query 6, one "AND ..."
+ * per line) leaves those embedded newlines and multi-space runs sitting
+ * verbatim inside the string AppendFormattedQueryText has to work with.
+ * Without normalizing first, those embedded raw newlines/extra spaces leak
+ * straight into the printed segments -- reproduced directly on Query 6: a
+ * segment ending in the ORIGINAL text's own embedded "\n" got this
+ * function's own appended "\n" tacked on right after it, printing a blank
+ * line with no content at all; and a later segment starting right after a
+ * user "AND ..." line's own 2-space indentation carried that raw 2-space
+ * prefix straight into the output instead of this function's own
+ * baseIndent, landing far to the left of every properly-indented line
+ * around it.
+ */
+static char *
+NormalizeWhitespace(const char *text)
+{
+    StringInfo out = makeStringInfo();
+    bool lastWasSpace = true; /* starts true so leading whitespace is dropped */
+    for (const char *p = text; *p != '\0'; p++)
+    {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        {
+            if (!lastWasSpace)
+                appendStringInfoChar(out, ' ');
+            lastWasSpace = true;
+        }
+        else
+        {
+            appendStringInfoChar(out, *p);
+            lastWasSpace = false;
+        }
+    }
+    while (out->len > 0 && out->data[out->len - 1] == ' ')
+        out->data[--out->len] = '\0'; /* drop a single trailing space left by trailing input whitespace */
+    return out->data;
+}
+
+/*
+ * AppendFormattedQueryText appends query to str as a conventionally
+ * SQL-formatted statement (each top-level clause -- FROM/JOIN/WHERE/AND --
+ * starting its own line, all at the SAME baseIndent, matching standard SQL
+ * style-guide layout) instead of a single unbroken line -- used for the
+ * "Query:" line specifically (see ExplainOneTask), where AppendWrappedIndentedText's
+ * plain character-column word-wrap turned out to still read as awkward/
+ * broken: it breaks wherever the column count happens to land, including
+ * mid-predicate (e.g. "... on t1.tripid <" / "t2.tripid WHERE ..."),
+ * which LOOKS like an indentation problem even though the leading
+ * whitespace itself is technically consistent. Breaking at real clause
+ * boundaries instead reads as an intentionally laid-out query, not a
+ * mid-sentence line wrap.
+ *
+ * Repeatedly finds the EARLIEST remaining occurrence of any of FROM/JOIN/
+ * WHERE/AND in a lowercased copy of the current cursor position (reusing
+ * FindKeywordToken, already used elsewhere in this codebase's own query-
+ * text rewriting for the identical whitespace-bounded, case-insensitive
+ * keyword-matching need), breaks the line there, and continues from that
+ * keyword. Since FindKeywordToken always returns the FIRST occurrence in
+ * whatever string it's handed, and cursor gets advanced to point exactly
+ * AT the keyword it just broke at, a naive "just search cursor again next
+ * iteration" would find that SAME keyword at position 0 forever, never
+ * reaching any LATER occurrence -- reproduced directly on this project's
+ * own BerlinMOD Query 6 (a chain of six "AND ..." conditions): only the
+ * FIRST "and" ever broke onto its own line, every one after it silently
+ * merged onto that same line since the search kept re-finding the first
+ * "and" it was already sitting on. Fixed by first checking whether cursor
+ * itself currently starts with one of these keywords and, if so, searching
+ * for the NEXT breakpoint only in the text AFTER that keyword's own
+ * length -- the segment actually printed still starts from the true
+ * cursor (so the keyword itself isn't dropped), only the SEARCH skips past
+ * it. "ON" is deliberately NOT a break keyword: a JOIN's own condition
+ * ("join x t2 on t1.a = t2.a") reads better staying on the JOIN's own line
+ * than split onto its own.
+ */
+static void
+AppendFormattedQueryText(StringInfo str, int baseIndent, const char *label, const char *query)
+{
+    static const char *breakKeywords[] = {"from", "join", "where", "and", NULL};
+    const char *cursor = NormalizeWhitespace(query);
+    bool firstSegment = true;
+
+    while (*cursor != '\0')
+    {
+        char *lowered = toLower((char *) cursor);
+
+        int skipLen = 0;
+        for (int i = 0; breakKeywords[i] != NULL; i++)
+        {
+            size_t kwLen = strlen(breakKeywords[i]);
+            if (strncmp(lowered, breakKeywords[i], kwLen) == 0 &&
+                (lowered[kwLen] == '\0' || lowered[kwLen] == ' '))
+            {
+                skipLen = (int) kwLen;
+                break;
+            }
+        }
+
+        char *earliest = NULL;
+        for (int i = 0; breakKeywords[i] != NULL; i++)
+        {
+            char *found = FindKeywordToken(lowered + skipLen, breakKeywords[i]);
+            if (found != NULL && (earliest == NULL || found < earliest))
+                earliest = found;
+        }
+
+        size_t segmentLen = (earliest != NULL) ? (size_t) (earliest - lowered) : strlen(cursor);
+        while (segmentLen > 0 && cursor[segmentLen - 1] == ' ')
+            segmentLen--; /* trim trailing space so each printed line ends cleanly */
+
+        appendStringInfoSpaces(str, baseIndent);
+        if (firstSegment && label != NULL)
+            appendStringInfoString(str, label);
+        appendBinaryStringInfo(str, cursor, segmentLen);
+        appendStringInfoChar(str, '\n');
+
+        if (earliest == NULL)
+            break;
+        cursor += (earliest - lowered);
+        firstSegment = false;
+    }
+}
+
 /*
  * ExplainOneTask prints the plan for a single, randomly-chosen tile of
  * `task`. Since colocate_shards() (see create_reshuffled_multirelation)
@@ -803,9 +938,12 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
                                        task->taskType, rand_tile);
     char *displayQuery = physicalQuery != NULL ? physicalQuery : logicalQuery;
 
-    appendStringInfoSpaces(es->str, es->indent * indent_group + 12);
-    appendStringInfo(es->str, "Query: %s\n", displayQuery);
-    appendStringInfoSpaces(es->str, es->indent * indent_group + 12);
+    /* A physical shard query easily runs 150-300+ characters on one line --
+     * AppendFormattedQueryText breaks it at real SQL clause boundaries
+     * (FROM/JOIN/WHERE/AND) instead of an arbitrary character column, so it
+     * reads as a deliberately laid-out query rather than a line wrapped
+     * mid-predicate. See that function's own comment. */
+    AppendFormattedQueryText(es->str, es->indent * indent_group + 12, "Query: ", displayQuery);
 
     char *localPlanText = physicalQuery != NULL ?
         ExplainOnHostingWorker(physicalQuery, taskNode) : NULL;
