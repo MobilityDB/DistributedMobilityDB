@@ -1,3 +1,19 @@
+/*****************************************************************************
+ *
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
+ *
+ * DistributedMobilityDB is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
+ *
+ *****************************************************************************/
+
 CREATE OR REPLACE FUNCTION create_temporary_points_table(table_name_in varchar(250), tiling tiling, table_name_out varchar(250))
     RETURNS boolean AS $$
 DECLARE
@@ -107,9 +123,31 @@ $$ LANGUAGE 'plpgsql';
 
 CREATE OR REPLACE FUNCTION getTilingType(table_name_in text)
     RETURNS text AS $$
+DECLARE
+    column_name varchar(30);
+    column_type varchar(30);
 BEGIN
-    -- Change it to the column type
-    RETURN 'spatial';
+    -- Was a stub that always returned 'spatial', regardless of the actual
+    -- column type -- meant a genuinely spatiotemporal table (tgeompoint)
+    -- always got tiling.type = 'spatial', silently skipping crange_method's
+    -- own "Generate Spatiotemporal Partitions" branch (crange.sql) in favor
+    -- of its "Generate Spatial Partitions" one, even though both branches
+    -- currently print the same INFO either way and diverge only via the
+    -- isMobilityDB checks nested inside each. getDistributedCol only
+    -- matches 'tgeompoint'/'geometry' columns (see that function's own
+    -- comment), so a NULL column_name here means neither type was found --
+    -- treated the same as the old stub's unconditional 'spatial' default,
+    -- not an error.
+    SELECT getDistributedCol(table_name_in) INTO column_name;
+    IF column_name IS NULL THEN
+        RETURN 'spatial';
+    END IF;
+    SELECT getDistColType(table_name_in, column_name) INTO column_type;
+    IF column_type = 'tgeompoint' THEN
+        RETURN 'spatiotemporal';
+    ELSE
+        RETURN 'spatial';
+    END IF;
 END;
 $$ LANGUAGE 'plpgsql';
 
