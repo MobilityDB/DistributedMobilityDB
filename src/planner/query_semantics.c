@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -21,6 +23,7 @@
 #include <utils/lsyscache.h>
 #include <utils/builtins.h>
 #include <optimizer/optimizer.h>
+#include <executor/spi.h>
 #include "planner/query_semantics.h"
 #include "utils/planner_utils.h"
 #include "utils/helper_functions.h"
@@ -342,12 +345,24 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
                 postProcessingFuncNames = lappend(postProcessingFuncNames, wrapperFuncName);
         }
 
+        /* EXPLAIN display only -- see LookupAggregateFinalFuncName's own
+         * comment. combinerOp names a real CREATE AGGREGATE (create_
+         * distfunction), which always has its own genuine FINALFUNC even
+         * though pg_dist_spatiotemporal_dist_functions.final is left NULL
+         * for this registration path; look up and show that real function
+         * name instead of a misleading "(none)". finalOp itself is
+         * untouched and still governs BuildRecombinedFuncCall's real
+         * composition -- this only changes what gets printed here. */
+        char *displayFinal = finalOp;
+        if (displayFinal == NULL && combinerOp != NULL)
+            displayFinal = LookupAggregateFinalFuncName(combinerOp);
+
         if (explainNotes->len > 0)
             appendStringInfoString(explainNotes, "\n");
         appendStringInfo(explainNotes, "%s(%s): worker=%s, combiner=%s, final=%s",
                          funcName, catalog->distCol, funcName,
                          combinerOp != NULL ? combinerOp : "(none)",
-                         finalOp != NULL ? finalOp : "(none)");
+                         displayFinal != NULL ? displayFinal : "(none)");
 
         if (selectList->len > 0)
             appendStringInfoString(selectList, ", ");
@@ -514,6 +529,70 @@ ReplicatedAggregateWalker(Node *node, ReplicatedAggregateSearch *search)
  * reusable across files" pattern FindKeywordToken/FindTopLevelKeywordToken
  * already followed).
  */
+
+/*
+ * LookupAggregateFinalFuncName looks up aggFuncName's own registered
+ * FINALFUNC (via pg_aggregate) and returns that function's own name, or
+ * NULL if aggFuncName doesn't resolve to a real aggregate. EXPLAIN-display
+ * only: RewriteSegmentedDistFuncCalls's own "final" op column
+ * (pg_dist_spatiotemporal_dist_functions.final) is always NULL for a
+ * function registered via create_distfunction's combinerOp/CREATE AGGREGATE
+ * path (see that file's own INSERT) -- that column's "final" only ever
+ * means "a plain reduction op like sum", which has no meaning for a
+ * function like cumulativeLength that needs a real 3-phase aggregate
+ * instead. The aggregate itself DOES always have a genuine FINALFUNC
+ * (create_distfunction's own CREATE AGGREGATE always sets one) -- printing
+ * "final=(none)" for a function that has a real final step just because
+ * this particular catalog column doesn't happen to record it was
+ * misleading. This looks up and displays that REAL final function's own
+ * name instead (e.g. "cumulativelength_final"), rather than inventing a
+ * fixed/generic label -- generalizes correctly to any future
+ * combinerOp-registered function without hardcoding anything about this
+ * one. Never consulted by BuildRecombinedFuncCall/real execution at all --
+ * purely cosmetic, changes only what EXPLAIN prints.
+ */
+extern char *
+LookupAggregateFinalFuncName(const char *aggFuncName)
+{
+    /* callerContext captured BEFORE SPI_connect() switches
+     * CurrentMemoryContext to its own execution context -- SPI_getvalue's
+     * return value lives in that SPI-owned context and doesn't survive
+     * SPI_finish(), so it has to be copied out into the caller's own
+     * context before that happens (same hazard/pattern as
+     * ExplainOnHostingWorker in distributed_mobilitydb_explain.c and
+     * GetSpatiotemporalCol in catalog/table_ops.c). */
+    MemoryContext callerContext = CurrentMemoryContext;
+
+    int spi_result = SPI_connect();
+    if (spi_result != SPI_OK_CONNECT)
+        elog(ERROR, "Could not connect to database using SPI");
+
+    StringInfo query = makeStringInfo();
+    appendStringInfo(query,
+        "SELECT finalproc.proname FROM pg_proc aggproc "
+        "JOIN pg_aggregate agg ON agg.aggfnoid = aggproc.oid "
+        "JOIN pg_proc finalproc ON finalproc.oid = agg.aggfinalfn "
+        "WHERE aggproc.proname = %s LIMIT 1", quote_literal_cstr(aggFuncName));
+    spi_result = SPI_execute(query->data, true, 1);
+
+    char *finalFuncName = NULL;
+    if (spi_result == SPI_OK_SELECT && SPI_processed > 0)
+    {
+        char *spiValue = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+        if (spiValue != NULL)
+        {
+            MemoryContext spiContext = MemoryContextSwitchTo(callerContext);
+            finalFuncName = pstrdup(spiValue);
+            MemoryContextSwitchTo(spiContext);
+        }
+    }
+
+    spi_result = SPI_finish();
+    if (spi_result != SPI_OK_FINISH)
+        elog(ERROR, "Could not disconnect from database using SPI");
+
+    return finalFuncName;
+}
 
 /*
  * BuildRecombinedFuncCall composes a registered distributed function's
