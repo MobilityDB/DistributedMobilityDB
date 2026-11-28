@@ -563,23 +563,23 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
      * be stripped before the (still real, accurate) rest of the plan is
      * appended into the actual output at the right indentation.
      */
-    ExplainState *citusEs = NewExplainState();
-    citusEs->format = es->format;
-    citusEs->costs = es->costs;
-    citusEs->verbose = es->verbose;
-    citusEs->analyze = es->analyze;
-    citusEs->timing = es->timing;
-    citusEs->buffers = es->buffers;
-    citusEs->summary = es->summary;
-    citusEs->settings = es->settings;
-    citusEs->wal = es->wal;
+    ExplainState *capturedEs = NewExplainState();
+    capturedEs->format = es->format;
+    capturedEs->costs = es->costs;
+    capturedEs->verbose = es->verbose;
+    capturedEs->analyze = es->analyze;
+    capturedEs->timing = es->timing;
+    capturedEs->buffers = es->buffers;
+    capturedEs->summary = es->summary;
+    capturedEs->settings = es->settings;
+    capturedEs->wal = es->wal;
 
     Query *rewrittenQuery = ParseQueryString(distPlan->segmentedRewriteQuery, NULL, 0);
-    CitusExplainOneQuery(rewrittenQuery, cursorOptions, into, citusEs,
+    CitusExplainOneQuery(rewrittenQuery, cursorOptions, into, capturedEs,
                          distPlan->segmentedRewriteQuery, params, queryEnv);
 
-    char *citusPlanText = pstrdup(citusEs->str->data);
-    char *planLine = strtok(citusPlanText, "\n");
+    char *capturedPlanText = pstrdup(capturedEs->str->data);
+    char *planLine = strtok(capturedPlanText, "\n");
     while (planLine != NULL)
     {
         char *trimmed = planLine;
@@ -668,21 +668,21 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
          * strategy case: it's the real plan that actually runs on the
          * workers, so shown directly rather than reimplemented by hand.
          */
-        ExplainState *citusEs = NewExplainState();
-        citusEs->format = es->format;
-        citusEs->costs = es->costs;
-        citusEs->verbose = es->verbose;
-        citusEs->analyze = es->analyze;
-        citusEs->timing = es->timing;
-        citusEs->buffers = es->buffers;
-        citusEs->summary = es->summary;
-        citusEs->settings = es->settings;
-        citusEs->wal = es->wal;
+        ExplainState *capturedEs = NewExplainState();
+        capturedEs->format = es->format;
+        capturedEs->costs = es->costs;
+        capturedEs->verbose = es->verbose;
+        capturedEs->analyze = es->analyze;
+        capturedEs->timing = es->timing;
+        capturedEs->buffers = es->buffers;
+        capturedEs->summary = es->summary;
+        capturedEs->settings = es->settings;
+        capturedEs->wal = es->wal;
 
-        CitusExplainOneQuery(copyObject(query), cursorOptions, into, citusEs, queryString, params, queryEnv);
+        CitusExplainOneQuery(copyObject(query), cursorOptions, into, capturedEs, queryString, params, queryEnv);
 
-        char *citusPlanText = pstrdup(citusEs->str->data);
-        char *planLine = strtok(citusPlanText, "\n");
+        char *capturedPlanText = pstrdup(capturedEs->str->data);
+        char *planLine = strtok(capturedPlanText, "\n");
         while (planLine != NULL)
         {
             char *trimmed = planLine;
@@ -1003,11 +1003,74 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
     PlannedStmt *plan = distributed_planner(parse, logicalQuery, 0, NULL);
     instr_time planduration;
     INSTR_TIME_SET_ZERO(planduration);
-    es->indent += 6;
+
+    /*
+     * Captured into a separate ExplainState first (same pattern as
+     * ExplainSegmentedRewrite), not written directly into es -- this
+     * fallback only runs when GetPhysicalTileQuery couldn't find a single
+     * physical tile to show (see this function's own top comment: the query
+     * needs a cross-node repartition). Capturing first lets the output below
+     * keep the plan's own nodes, structure and cost estimates while leaving
+     * out the executor bookkeeping entries (job and task-count lines) that
+     * don't describe the plan itself.
+     */
+    ExplainState *capturedEs = NewExplainState();
+    capturedEs->format = es->format;
+    capturedEs->costs = es->costs;
+    capturedEs->verbose = es->verbose;
+    capturedEs->analyze = es->analyze;
+    capturedEs->timing = es->timing;
+    capturedEs->buffers = es->buffers;
+    capturedEs->summary = es->summary;
+    capturedEs->settings = es->settings;
+    capturedEs->wal = es->wal;
+
     DestReceiver *tupleStoreDest = CreateTuplestoreDestReceiver();
-    ExplainWorkerPlan(plan, tupleStoreDest, es, logicalQuery, NULL, NULL,
+    ExplainWorkerPlan(plan, tupleStoreDest, capturedEs, logicalQuery, NULL, NULL,
                       &planduration);
-    ExplainEndOutput(es);
+    ExplainEndOutput(capturedEs);
+
+    /* Same base indent "Node:"/"Query:" themselves use just above (this
+     * function's own established formula) -- keeps this fallback's output
+     * visually anchored under the task it belongs to, matching the
+     * localPlanText branch above. No matching "es->indent -=" needed (this
+     * is the last statement in the function): ExplainPlanStrategies' own
+     * loop already saves/restores es->indent around this whole call
+     * regardless of which branch ran. */
+    int fallbackBaseIndent = es->indent * indent_group + 12;
+    char *capturedPlanText = pstrdup(capturedEs->str->data);
+    char *planLine = strtok(capturedPlanText, "\n");
+    while (planLine != NULL)
+    {
+        char *trimmed = planLine;
+        while (*trimmed == ' ')
+            trimmed++;
+        /* Skip a leading "->  " (a plan-tree connector, not part of the
+         * node's own name) before matching -- these entries appear either
+         * as a bare node name or preceded by a connector, depending on tree
+         * depth/position. */
+        char *afterArrow = trimmed;
+        if (strncmp(afterArrow, "->", 2) == 0)
+        {
+            afterArrow += 2;
+            while (*afterArrow == ' ')
+                afterArrow++;
+        }
+        bool isBookkeepingLine =
+            strncmp(afterArrow, "Custom Scan (Citus Adaptive)", strlen("Custom Scan (Citus Adaptive)")) == 0 ||
+            strncmp(afterArrow, "MapMergeJob", strlen("MapMergeJob")) == 0 ||
+            strncmp(trimmed, "Map Task Count:", strlen("Map Task Count:")) == 0 ||
+            strncmp(trimmed, "Merge Task Count:", strlen("Merge Task Count:")) == 0 ||
+            strncmp(trimmed, "Task Count: 1", strlen("Task Count: 1")) == 0 ||
+            strncmp(trimmed, "Tasks Shown: None, not supported for re-partition queries",
+                   strlen("Tasks Shown: None, not supported for re-partition queries")) == 0;
+        if (!isBookkeepingLine)
+        {
+            appendStringInfoSpaces(es->str, fallbackBaseIndent);
+            appendStringInfo(es->str, "%s\n", planLine);
+        }
+        planLine = strtok(NULL, "\n");
+    }
 }
 
 /*
