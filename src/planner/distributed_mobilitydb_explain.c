@@ -961,10 +961,41 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
         localPlanText = NULL;
     if (localPlanText != NULL)
     {
-        es->indent += 6;
-        appendStringInfoSpaces(es->str, es->indent * indent_group);
-        appendStringInfo(es->str, "%s\n", localPlanText);
-        es->indent -= 6;
+        /* localPlanText is multi-line (either jsonb_pretty()'s own
+         * indentation, or RenderLocalPlanTree's own per-depth indentation --
+         * see dmdb.explain_raw_local_plan). Every line gets the
+         * SAME base indent "Node:"/"Query:" themselves use just above
+         * (es->indent * indent_group + 12) -- two earlier versions of this
+         * both got it wrong in opposite directions: printing that base
+         * indent only once before the whole (already multi-line) block let
+         * every line after its own first embedded '\n' land flush at
+         * column 0, visually detached from the task it belongs to; a next
+         * attempt fixed that but computed a SEPARATE, deeper base
+         * (es->indent += 6 before multiplying) that put the plan's first
+         * line a disproportionate distance to the right of "Query:" instead
+         * of directly under it. Reusing the identical formula anchors the
+         * plan's first line right under "Query:", with the tree's own
+         * internal per-depth indentation (the "->"/two-space nesting)
+         * showing its actual shape from there. */
+        int baseIndent = es->indent * indent_group + 12;
+        appendStringInfoSpaces(es->str, baseIndent);
+        appendStringInfoString(es->str, "Local Plan:\n");
+        char *lineStart = localPlanText;
+        /* *lineStart != '\0' guard: RenderLocalPlanTree's own output always
+         * ends with a trailing '\n' (every recursive line, including the
+         * last, appends one) -- without this guard, the final split after
+         * that trailing newline is an empty tail string, which would still
+         * print one extra, content-less indented line before the loop
+         * naturally ends. */
+        while (lineStart != NULL && *lineStart != '\0')
+        {
+            char *lineEnd = strchr(lineStart, '\n');
+            size_t lineLen = (lineEnd != NULL) ? (size_t) (lineEnd - lineStart) : strlen(lineStart);
+            appendStringInfoSpaces(es->str, baseIndent);
+            appendBinaryStringInfo(es->str, lineStart, lineLen);
+            appendStringInfoChar(es->str, '\n');
+            lineStart = (lineEnd != NULL) ? lineEnd + 1 : NULL;
+        }
         return;
     }
 
