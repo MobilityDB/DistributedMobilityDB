@@ -83,6 +83,7 @@ static char *FindEarliestSortModifier(const char *chunk);
 static char *StripTrailingOrderBy(const char *queryText);
 static char *GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
 static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
+static char *ReplaceTopLevelSelectList(const char *query, const char *selectList);
 
 
 
@@ -2096,6 +2097,33 @@ SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan)
                          quote_identifier(groupCol), ++keyNumber);
     }
     return keyNumber > 0 ? keys->data : NULL;
+}
+
+/*
+ * ReplaceTopLevelSelectList returns a copy of query whose outermost SELECT
+ * list (everything between the leading SELECT and its top-level FROM) is
+ * replaced by selectList, or NULL when query doesn't start with a plain
+ * SELECT or has no top-level FROM (e.g. it starts with its own WITH clause).
+ */
+static char *
+ReplaceTopLevelSelectList(const char *query, const char *selectList)
+{
+    char *lowered = pstrdup(query);
+    for (char *p = lowered; *p != '\0'; p++)
+        *p = tolower((unsigned char) *p);
+    const char *start = lowered;
+    while (isspace((unsigned char) *start))
+        start++;
+    if (strncmp(start, "select", 6) != 0 || !isspace((unsigned char) start[6]))
+        return NULL;
+    char *fromPos = FindTopLevelKeywordToken(start + 6, "from");
+    if (fromPos == NULL)
+        return NULL;
+    StringInfo result = makeStringInfo();
+    appendBinaryStringInfo(result, query, (start - lowered) + 6);
+    appendStringInfo(result, " %s ", selectList);
+    appendStringInfoString(result, query + (fromPos - lowered));
+    return result->data;
 }
 
 /*
