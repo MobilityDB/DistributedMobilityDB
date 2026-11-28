@@ -138,6 +138,33 @@ AddCatalogFilterInfo(STMultirelationCatalog tbl, CatalogFilter *catalogFilter, N
             catalogFilter->tileExpand = false;
         catalogFilter->candidates = tbl.numTiles;
         catalogFilter->predicate = (Datum) predType;
+
+        /* dmdb.use_query_designator (off by default): callers only ever pass
+         * RANGE+IsConst for a node that's already been checked IsA(node,
+         * Const) (see AnalyseCatalog, query_semantics.c) -- ask the tiles
+         * catalog for a real candidate count via the same lookup
+         * QueryDesignator itself uses to actually restrict the pushed-down
+         * query (multi_phase_executor.c), instead of leaving the
+         * conservative tbl.numTiles default set just above. Gated behind
+         * the identical GUC so this EXPLAIN-facing number stays truthful to
+         * what real execution does: with the GUC off, every tile really is
+         * touched (today's existing, actually-correct-in-that-case
+         * numTiles default) -- showing a narrowed count here without also
+         * narrowing execution would be misleading in the other direction. */
+        if (predType == RANGE && IsConst)
+        {
+            const char *flag = GetConfigOption("dmdb.use_query_designator", true, false);
+            if (flag != NULL && strcmp(flag, "on") == 0)
+            {
+                char *tileKeyColumn = NULL;
+                int totalTiles = 0;
+                bool found = false;
+                List *tileKeys = QueryDesignatorCandidateTiles(tbl.table_oid, (Const *) node,
+                                                                &tileKeyColumn, &totalTiles, &found);
+                if (found && totalTiles > 0)
+                    catalogFilter->candidates = list_length(tileKeys);
+            }
+        }
     }
 }
 
