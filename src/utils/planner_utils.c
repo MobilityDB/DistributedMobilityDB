@@ -161,8 +161,15 @@ AddCatalogFilterInfo(STMultirelationCatalog tbl, CatalogFilter *catalogFilter, N
                 bool found = false;
                 List *tileKeys = QueryDesignatorCandidateTiles(tbl.table_oid, (Const *) node,
                                                                 &tileKeyColumn, &totalTiles, &found);
-                if (found && totalTiles > 0)
-                    catalogFilter->candidates = list_length(tileKeys);
+                /* Same "real narrowing" test QueryDesignator applies before it
+                 * rewrites anything (1..totalTiles-1 candidates): an empty or
+                 * full candidate list leaves execution untouched on every
+                 * tile, so the displayed count keeps the tbl.numTiles default
+                 * too, rather than reporting 0 tasks for a box that overlaps
+                 * no tile. */
+                int candidateCount = list_length(tileKeys);
+                if (found && candidateCount > 0 && candidateCount < totalTiles)
+                    catalogFilter->candidates = candidateCount;
             }
         }
     }
