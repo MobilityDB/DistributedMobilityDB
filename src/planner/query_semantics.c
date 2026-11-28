@@ -24,6 +24,7 @@
 #include <utils/builtins.h>
 #include <optimizer/optimizer.h>
 #include <executor/spi.h>
+#include <distributed/pg_dist_partition.h>
 #include "planner/query_semantics.h"
 #include "utils/planner_utils.h"
 #include "utils/helper_functions.h"
@@ -59,6 +60,33 @@ TargetEntryReferencesGroupCol(TargetEntry *te, Query *parse, STMultirelation *re
     char *varColName = get_attname(varRte->relid, var->varattno, false);
     return varColName != NULL &&
            strcasecmp(varColName, replicatedTable->catalogTableInfo.groupCol) == 0;
+}
+
+/*
+ * TargetEntryReferencesSafePassthroughColumn extends
+ * TargetEntryReferencesGroupCol to also accept a plain Var referencing ANY
+ * column of one of referenceTableRelids -- a Citus reference table joined
+ * against table, broadcast identically onto every one of table's own
+ * tiles/fragments (see RewriteSegmentedDistFuncCalls's own comment on
+ * gathering this list). Unlike table's own groupCol, a reference table's
+ * column carries no risk of reading a wrong per-fragment value: it isn't
+ * part of table's own segmented data at all, so any tile's own local copy
+ * of it already agrees with every other tile's. Used by
+ * RewriteSegmentedDistFuncCalls (SELECT list) and
+ * SortClauseIsSafeGroupColOnly (ORDER BY) to allow this passthrough in both
+ * places, the same way an explicit groupCol reference already was.
+ */
+static bool
+TargetEntryReferencesSafePassthroughColumn(TargetEntry *te, Query *parse,
+                                           STMultirelation *table, List *referenceTableRelids)
+{
+    if (TargetEntryReferencesGroupCol(te, parse, table))
+        return true;
+    if (!IsA(te->expr, Var))
+        return false;
+    Var *var = (Var *) te->expr;
+    RangeTblEntry *varRte = rt_fetch(var->varno, parse->rtable);
+    return list_member_oid(referenceTableRelids, varRte->relid);
 }
 
 /*
@@ -229,7 +257,7 @@ extern char *
 RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirelations *tablesList,
                               char **explainNotesOut, char **postProcessingNotesOut)
 {
-    if (tablesList == NULL || tablesList->length != 1)
+    if (tablesList == NULL || tablesList->length == 0)
         return NULL;
 
     /*
@@ -239,11 +267,35 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
      * Only STRte actually wraps an STMultirelation with tiling catalog
      * info; anything else has nothing for this rewrite to key off.
      */
-    Rte *rteNode = (Rte *) linitial(tablesList->tables);
-    if (rteNode->RteType != STRte)
+    STMultirelation *table = NULL;
+    List *referenceTableRelids = NIL;
+    ListCell *rteCell;
+    foreach(rteCell, tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(rteCell);
+        if (rteNode->RteType == STRte)
+        {
+            if (table != NULL)
+                return NULL;
+            table = (STMultirelation *) rteNode->rte;
+        }
+        else if (rteNode->RteType == CitusRte)
+        {
+            CitusRteNode *citusRte = (CitusRteNode *) rteNode->rte;
+            if (citusRte->partitionMethod == DISTRIBUTE_BY_HASH ||
+                citusRte->partitionMethod == DISTRIBUTE_BY_RANGE)
+                return NULL;
+            referenceTableRelids = lappend_oid(referenceTableRelids,
+                                               ((RangeTblEntry *) lfirst(citusRte->rangeTableCell))->relid);
+        }
+        else
+        {
+            return NULL;
+        }
+    }
+    if (table == NULL)
         return NULL;
 
-    STMultirelation *table = (STMultirelation *) rteNode->rte;
     STMultirelationCatalog *catalog = &table->catalogTableInfo;
     if (!catalog->segmentation || catalog->groupCol == NULL)
         return NULL;
@@ -278,6 +330,23 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
 
     StringInfo selectList = makeStringInfo();
     StringInfo explainNotes = makeStringInfo();
+    /*
+     * groupByExtra collects every REFERENCE-table passthrough column
+     * (table.column, matching selectList's own qualification) found in the
+     * target list, alongside catalog->groupCol itself in the final GROUP
+     * BY -- not just catalog->groupCol alone. A single trip can legitimately
+     * match more than one distinct reference-table row (e.g. a trip
+     * crossing several of points_ref's own points), and grouping by
+     * groupCol alone would collapse all of THOSE rows into one, silently
+     * discarding every point but one, exactly the kind of silent data loss
+     * this whole file exists to avoid. Grouping by the passthrough columns
+     * too keeps each distinct match its own row, while the recombined
+     * dist-func value stays correct regardless (it depends only on
+     * groupCol, already a plain functional dependency once groupCol is
+     * fixed). The segmented table's own groupCol column itself is never
+     * added here -- it's already the base GROUP BY key below.
+     */
+    StringInfo groupByExtra = makeStringInfo();
     List *postProcessingFuncNames = NIL;
     bool foundAny = false;
 
@@ -301,16 +370,35 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
          */
         if (IsA(targetEntry->expr, Var))
         {
+            if (!TargetEntryReferencesSafePassthroughColumn(targetEntry, parse, table, referenceTableRelids))
+                return NULL;
+
             Var *var = (Var *) targetEntry->expr;
             RangeTblEntry *varRte = rt_fetch(var->varno, parse->rtable);
             char *varColName = get_attname(varRte->relid, var->varattno, false);
-            if (varColName == NULL || strcasecmp(varColName, catalog->groupCol) != 0)
+            /* varRte->eref->aliasname, NOT get_rel_name(varRte->relid) --
+             * core (the FROM/WHERE text below) is copied VERBATIM from the
+             * original query_string, which qualifies every column by
+             * whatever alias that query itself used (e.g. "t"/"v"/"p" in
+             * "FROM trips_6t t, vehicles_ref v, ..."), not the bare table
+             * name; eref->aliasname is always populated (defaults to the
+             * bare table name when the query used none), so this matches
+             * either way. Using get_rel_name here instead would silently
+             * break on any query that actually aliased its tables. */
+            char *varTableName = varRte->eref != NULL ? varRte->eref->aliasname : NULL;
+            if (varColName == NULL || varTableName == NULL)
                 return NULL;
 
             if (selectList->len > 0)
                 appendStringInfoString(selectList, ", ");
-            appendStringInfo(selectList, "%s as %s", catalog->groupCol,
-                             targetEntry->resname != NULL ? targetEntry->resname : catalog->groupCol);
+            appendStringInfo(selectList, "%s.%s as %s", varTableName, varColName,
+                             targetEntry->resname != NULL ? targetEntry->resname : varColName);
+
+            if (varRte->relid != catalog->table_oid)
+            {
+                appendStringInfoString(groupByExtra, ", ");
+                appendStringInfo(groupByExtra, "%s.%s", varTableName, varColName);
+            }
             continue;
         }
 
@@ -468,8 +556,9 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
         last[--lastLen] = '\0';
 
     StringInfo newQuery = makeStringInfo();
-    appendStringInfo(newQuery, "select %s %s group by %s.%s %s",
-                     selectList->data, core, groupColAlias, catalog->groupCol, suffix);
+    appendStringInfo(newQuery, "select %s %s group by %s.%s%s %s",
+                     selectList->data, core, groupColAlias, catalog->groupCol,
+                     groupByExtra->data, suffix);
     if (explainNotesOut != NULL)
         *explainNotesOut = explainNotes->data;
     if (postProcessingNotesOut != NULL && postProcessingFuncNames != NIL)
