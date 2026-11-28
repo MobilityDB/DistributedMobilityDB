@@ -1,3 +1,19 @@
+/*****************************************************************************
+ *
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
+ *
+ * DistributedMobilityDB is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
+ *
+ *****************************************************************************/
+
 CREATE OR REPLACE FUNCTION crange_method(table_name_in text, table_name_out text, tiling tiling)
     RETURNS integer AS $$
 DECLARE
@@ -90,7 +106,7 @@ BEGIN
     --Partitioning
     --------------------------------------------------------------------------------------------------------------------------------------------------------
     -- Partition data
-        RAISE INFO 'Generating Tiles:';
+        -- RAISE INFO 'Generating Tiles:';
         -- Initialization
         counter := 1;
         IF tiling.isMobilityDB THEN

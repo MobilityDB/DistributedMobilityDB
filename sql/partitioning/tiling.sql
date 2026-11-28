@@ -1,3 +1,19 @@
+/*****************************************************************************
+ *
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
+ *
+ * DistributedMobilityDB is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
+ *
+ *****************************************************************************/
+
 -- Set search path to allow using some data types from other extensions
 SET search_path = SCHEMA,public;
 --------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -39,8 +55,15 @@ BEGIN
     -- extension being CREATEd in this database yet). Via EXECUTE, not a
     -- bare statement, to be certain this utility command runs correctly
     -- from inside a plpgsql function body regardless of Postgres version
-    -- quirks.
-    EXECUTE 'CREATE EXTENSION IF NOT EXISTS dblink';
+    -- quirks. Checked first rather than relying on IF NOT EXISTS' own
+    -- skip: dblink is already installed on every call after the first, and
+    -- CREATE EXTENSION IF NOT EXISTS still emits a NOTICE ("extension
+    -- \"dblink\" already exists, skipping") every single time even though
+    -- nothing happens -- this avoids ever reaching that statement once
+    -- it's already installed, so there's no message to suppress.
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'dblink') THEN
+        EXECUTE 'CREATE EXTENSION dblink';
+    END IF;
     PERFORM checkTileSizeCreations();
     -- Check if the output table exists or not
     EXECUTE format('%s', concat('SELECT to_regclass(''public.', table_name_out, ''')'))
@@ -86,7 +109,7 @@ BEGIN
 
     temp_start_time := clock_timestamp();
     -- Preprocessing
-    RAISE INFO 'Collecting information:';
+    -- RAISE INFO 'Collecting information:';
     -- Get Primary key column
     SELECT getGroupCol(table_name_in)
     INTO tiling.groupCol;
@@ -142,10 +165,10 @@ BEGIN
     -- Granularity detection -- against table_name_in, not staged_source
     -- (which isn't staged yet at this point).
     IF tiling_granularity IS NULL THEN
-        RAISE INFO 'Granularity Detection';
+        -- RAISE INFO 'Granularity Detection';
         SELECT tilingGranularityDetection(table_name_in, table_name_out, tiling)
         INTO tiling.granularity;
-        RAISE INFO 'Granularity: %',tiling.granularity;
+        -- RAISE INFO 'Granularity: %',tiling.granularity;
     ELSE
         tiling.granularity := tiling_granularity;
     END IF;

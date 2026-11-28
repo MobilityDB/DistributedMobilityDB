@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -68,5 +70,17 @@ extern char *RewriteReplicatedAggregateInCTEs(Query *parse, const char *query_st
 
 /* Analyses fromExpr's predicates against tbl's catalog to derive its candidate-tile filter. */
 extern CatalogFilter *AnalyseCatalog(STMultirelation *tbl, FromExpr * fromExpr);
+
+/*
+ * EXPLAIN-display only: looks up aggFuncName's own registered FINALFUNC (via
+ * pg_aggregate) and returns that function's own name, or NULL if it doesn't
+ * resolve to a real aggregate. Used to show a combinerOp-registered
+ * function's REAL final step (e.g. "cumulativelength_final") instead of a
+ * misleading "final=(none)" -- pg_dist_spatiotemporal_dist_functions.final
+ * is always NULL for this registration path even though the underlying
+ * CREATE AGGREGATE always has a genuine FINALFUNC of its own. See the .c
+ * file for the full rationale. Never consulted by real execution.
+ */
+extern char *LookupAggregateFinalFuncName(const char *aggFuncName);
 
 #endif /* QUERY_SEMANTICS_CHECK_H */

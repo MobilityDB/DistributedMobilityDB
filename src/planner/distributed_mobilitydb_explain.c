@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -27,6 +29,10 @@
 #include <tcop/tcopprot.h>
 #include <executor/spi.h>
 #include <utils/builtins.h>
+#include <utils/guc.h>
+#include <distributed/citus_custom_scan.h>
+#include <distributed/multi_physical_planner.h>
+#include <distributed/deparse_shard_query.h>
 
 /* Var_Explain_Passthrough_Marker and Var_Same_Tile_Dispatch_Marker are
  * defined in distributed_mobilitydb_planner.h (included via this file's own
@@ -57,7 +63,7 @@ static void ExplainWorkerPlan(PlannedStmt *plannedstmt, DestReceiver *dest, Expl
 static void InitializeDistributedQueryExplain(DistributedQueryExplain *distributedQueryExplain,
                                               ExplainState *es, const char *queryString);
 static void ExplainQueryType(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es);
-static char * getQueryType(List *strategies, bool hasWhereClause);
+static char * getQueryType(List *strategies, bool hasWhereClause, bool hasReferenceTableJoin);
 static void ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es,
                                     int cursorOptions, IntoClause *into, ParamListInfo params,
                                     QueryEnvironment *queryEnv);
@@ -67,6 +73,9 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
                              const char *queryString, ParamListInfo params, QueryEnvironment *queryEnv);
 static void ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group);
 static void ExplainOneTask(ExecutorTask *task, STMultirelation *base, ExplainState *es, int indent_group);
+static char * NormalizeWhitespace(const char *text);
+static void AppendFormattedQueryText(StringInfo str, int baseIndent, const char *label,
+                                     const char *query);
 static char * GetLocalQuery(char *query_string, Oid base, ExecTaskType taskType, int rand_tile);
 static char * GetPhysicalTileQuery(char *query_string, ExecTaskType taskType, int rand_tile,
                                    TaskNode *taskNode);
@@ -284,17 +293,39 @@ InitializeDistributedQueryExplain(DistributedQueryExplain *distributedQueryExpla
 static void ExplainQueryType(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es)
 {
     StringInfo temp = makeStringInfo();
-    appendStringInfo(temp, "(Query Type: %s)", getQueryType(distPlan->strategies, distPlan->hasWhereClause));
+    bool hasReferenceTableJoin = distPlan->tablesList != NULL && distPlan->tablesList->refCount > 0;
+    appendStringInfo(temp, "(Query Type: %s)",
+                     getQueryType(distPlan->strategies, distPlan->hasWhereClause, hasReferenceTableJoin));
     ExplainPropertyText("Distributed Spatiotemporal Planner", temp->data, es);
 }
 
-/* getQueryType renders the combination of chosen strategies as a short human-readable label. */
-static char * getQueryType(List *strategies, bool hasWhereClause)
+/*
+ * getQueryType renders the combination of chosen strategies as a short
+ * human-readable label.
+ *
+ * hasReferenceTableJoin distinguishes PredicatePushDown's two distinct
+ * shapes (distributed_mobilitydb_planner.c's ProcessPredicateClause adds
+ * this same strategy for both): a genuine single-table spatiotemporal
+ * range/window query (e.g. "WHERE t.trip && stbox(<bbox>, <tstzspan>)",
+ * no join at all) vs. a single spatiotemporal table joined against a
+ * reference table on an intersection/distance predicate (e.g. BerlinMOD
+ * Q4's "trips t, vehicles_ref v, points_ref p WHERE ... AND
+ * ST_Intersects(...)") -- the former is labeled "Range Query", the latter
+ * "Broadcast Join" (both per explicit request): a reference table is
+ * fully replicated ("broadcast") to every node, so this predicate is
+ * pushed down and evaluated locally against each tile's own copy with no
+ * reshuffle needed -- the standard distributed-systems name for exactly
+ * this join pattern. Not the same thing as the existing "Range" label
+ * above (TileScanRebalancer -- an actual tile-rebalance, a different
+ * strategy entirely).
+ */
+static char * getQueryType(List *strategies, bool hasWhereClause, bool hasReferenceTableJoin)
 {
     ListCell *cell = NULL;
     bool colocated = false;
     bool range = false;
     bool knn = false;
+    bool predicatePushDown = false;
     foreach(cell, strategies)
     {
         StrategyType strategy = (StrategyType)lfirst_int(cell);
@@ -306,6 +337,8 @@ static char * getQueryType(List *strategies, bool hasWhereClause)
             range = true;
         else if (strategy == KNN)
             knn = true;
+        else if (strategy == PredicatePushDown)
+            predicatePushDown = true;
     }
     if (colocated && range)
         return "Colocated - Range";
@@ -317,10 +350,57 @@ static char * getQueryType(List *strategies, bool hasWhereClause)
         return "Range";
     else if (knn)
         return "Knn";
+    else if (predicatePushDown && !hasReferenceTableJoin)
+        return "Range Query";
+    else if (predicatePushDown && hasReferenceTableJoin)
+        return "Broadcast Join";
     else if (hasWhereClause)
         return "Filtered Scan";
     else
         return "Full Scan";
+}
+
+/*
+ * GetRepresentativeWorkerQuery plans rewrittenQuery through Citus' own
+ * distributed_planner() (the same function this extension's own planner
+ * hook hands a segmented rewrite to for real execution -- see
+ * distributed_mobilitydb_planner.c) and returns the literal,
+ * shard-qualified SQL text of its FIRST task (TaskQueryString,
+ * deparse_shard_query.h) -- the actual query Citus sends to one worker,
+ * not an approximation reconstructed by this extension via text
+ * substitution. Every tile's own task differs only in which shard(s) it
+ * targets, not in shape, so one is representative of all -- matching the
+ * "Tasks Shown: One of N" convention Citus' own EXPLAIN already uses in
+ * the Query Plan section just below this. Returns NULL if the plan doesn't
+ * resolve to a genuine distributed CustomScan (shouldn't happen for a
+ * query that already reached this function, but this is EXPLAIN-only
+ * display -- falling back to omitting the line costs nothing, unlike
+ * risking a wrong guess).
+ *
+ * Deliberately plans a FRESH copy of rewrittenQuery rather than the same
+ * Query object CitusExplainOneQuery goes on to plan again just below --
+ * distributed_planner() (like most Postgres planner entry points)
+ * mutates its input Query in place, so sharing one Query object across
+ * two separate planning calls risks the second call seeing an
+ * already-mutated tree.
+ */
+static char *
+GetRepresentativeWorkerQuery(const char *rewrittenQueryString, int cursorOptions, ParamListInfo params)
+{
+    Query *queryForPlanning = ParseQueryString(rewrittenQueryString, NULL, 0);
+    PlannedStmt *plannedStmt = distributed_planner(queryForPlanning, rewrittenQueryString,
+                                                    cursorOptions, params);
+    CustomScan *customScan = FetchCitusCustomScanIfExists(plannedStmt->planTree);
+    if (customScan == NULL)
+        return NULL;
+
+    DistributedPlan *distributedPlan = GetDistributedPlan(customScan);
+    if (distributedPlan == NULL || distributedPlan->workerJob == NULL ||
+        distributedPlan->workerJob->taskList == NIL)
+        return NULL;
+
+    Task *firstTask = (Task *) linitial(distributedPlan->workerJob->taskList);
+    return TaskQueryString(firstTask);
 }
 
 /*
@@ -341,12 +421,50 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
                         int cursorOptions, IntoClause *into, ParamListInfo params,
                         QueryEnvironment *queryEnv)
 {
-    Rte *rteNode = (Rte *) linitial(distPlan->tablesList->tables);
-    STMultirelation *table = (STMultirelation *) rteNode->rte;
+    /*
+     * Find the STRte entry explicitly rather than assuming linitial() is
+     * it -- true as long as RewriteSegmentedDistFuncCalls only ever saw a
+     * single-table tablesList, but that assumption broke once it started
+     * accepting a segmented table joined against reference table(s) too
+     * (query_semantics.c): a query that lists its reference table(s)
+     * before the segmented one in FROM (e.g. "FROM vehicles_ref v,
+     * trips_6t t") puts a CitusRteNode at tablesList->tables' own head
+     * instead, which linitial()+blind-cast would have silently
+     * type-punned as an STMultirelation.
+     */
+    STMultirelation *table = NULL;
+    ListCell *rteCell;
+    foreach(rteCell, distPlan->tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(rteCell);
+        if (rteNode->RteType == STRte)
+        {
+            table = (STMultirelation *) rteNode->rte;
+            break;
+        }
+    }
     int indent_group = 2;
 
     ExplainOpenGroup("DistributedQueryExplain", "Distributed Query", true, es);
-    ExplainPropertyText("Distributed Spatiotemporal Planner", "(Query Type: Segmented Distributed Function)", es);
+    /*
+     * "Broadcast Join" label only when a reference table is actually
+     * joined in (tablesList->length > 1 -- the segmented table plus at
+     * least one reference table, see RewriteSegmentedDistFuncCalls's own
+     * comment) -- same term and same reasoning as getQueryType's own
+     * PredicatePushDown-with-a-reference-table case above (BerlinMOD Q4):
+     * a reference table is fully replicated ("broadcast") to every node,
+     * so the rewritten query's own FROM/WHERE/join text is carried through
+     * unchanged and evaluated locally against each tile's own copy, no
+     * reshuffle needed. Previously read "Push Down Scan"; renamed to match
+     * per explicit request, for consistency with the same join pattern's
+     * label elsewhere in this file. The plain single-table case (no join
+     * at all) keeps its own separate, unchanged label -- there's no join
+     * to name there at all, it's just the one recombination.
+     */
+    const char *queryTypeLabel = distPlan->tablesList->length > 1
+        ? "(Query Type: Broadcast Join)"
+        : "(Query Type: Segmented Distributed Function)";
+    ExplainPropertyText("Distributed Spatiotemporal Planner", queryTypeLabel, es);
 
     ExplainOpenGroup("QueryParameters", "Query Parameters", true, es);
     appendStringInfoSpaces(es->str, es->indent * indent_group);
@@ -384,8 +502,14 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
         appendStringInfo(es->str, "Post processing functions: %s\n",
                          distPlan->segmentedRewritePostProcessingNotes);
     }
+    char *workerQueryText = GetRepresentativeWorkerQuery(distPlan->segmentedRewriteQuery, cursorOptions, params);
     appendStringInfoSpaces(es->str, es->indent * indent_group);
-    appendStringInfo(es->str, "Rewritten query: %s\n", distPlan->segmentedRewriteQuery);
+    if (workerQueryText != NULL)
+        appendStringInfo(es->str, "Worker query (representative, one of %d tile%s): %s\n",
+                         table->catalogTableInfo.numTiles, table->catalogTableInfo.numTiles == 1 ? "" : "s",
+                         workerQueryText);
+    else
+        appendStringInfo(es->str, "Worker query: (unavailable)\n");
     es->indent -= indent_group * 2;
     ExplainCloseGroup("QueryParameters", "Query Parameters", true, es);
 
@@ -403,8 +527,33 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
      * stale, printing "DISTINCT ON" over a plan that was actually a
      * HashAggregate/GROUP BY the whole time.
      */
-    appendStringInfo(es->str, "Combine per-tile fragments (GROUP BY %s):\n", table->catalogTableInfo.groupCol);
+    appendStringInfoString(es->str, "Combine per-tile fragments:\n");
     es->indent += indent_group;
+
+    /*
+     * Restates each recombined function's own worker/combiner/final
+     * configuration right here, next to the actual combine step in the
+     * Query Plan itself -- not just up in the Query Parameters summary
+     * above (segmentedRewriteExplainNotes is the same data both places
+     * read from). Someone reading top-to-bottom through the *plan*
+     * shouldn't have to scroll back up to the parameters section to see
+     * which op is doing the combining they're looking at right here.
+     */
+    if (distPlan->segmentedRewriteExplainNotes != NULL)
+    {
+        appendStringInfoSpaces(es->str, es->indent * indent_group);
+        appendStringInfo(es->str, "Using:\n");
+        es->indent += indent_group;
+        char *planNotes = pstrdup(distPlan->segmentedRewriteExplainNotes);
+        char *planNoteLine = strtok(planNotes, "\n");
+        while (planNoteLine != NULL)
+        {
+            appendStringInfoSpaces(es->str, es->indent * indent_group);
+            appendStringInfo(es->str, "%s\n", planNoteLine);
+            planNoteLine = strtok(NULL, "\n");
+        }
+        es->indent -= indent_group;
+    }
 
     /*
      * Capture Citus' own explain into a throwaway ExplainState (copying
@@ -415,23 +564,23 @@ ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan, ExplainSta
      * be stripped before the (still real, accurate) rest of the plan is
      * appended into the actual output at the right indentation.
      */
-    ExplainState *citusEs = NewExplainState();
-    citusEs->format = es->format;
-    citusEs->costs = es->costs;
-    citusEs->verbose = es->verbose;
-    citusEs->analyze = es->analyze;
-    citusEs->timing = es->timing;
-    citusEs->buffers = es->buffers;
-    citusEs->summary = es->summary;
-    citusEs->settings = es->settings;
-    citusEs->wal = es->wal;
+    ExplainState *capturedEs = NewExplainState();
+    capturedEs->format = es->format;
+    capturedEs->costs = es->costs;
+    capturedEs->verbose = es->verbose;
+    capturedEs->analyze = es->analyze;
+    capturedEs->timing = es->timing;
+    capturedEs->buffers = es->buffers;
+    capturedEs->summary = es->summary;
+    capturedEs->settings = es->settings;
+    capturedEs->wal = es->wal;
 
     Query *rewrittenQuery = ParseQueryString(distPlan->segmentedRewriteQuery, NULL, 0);
-    CitusExplainOneQuery(rewrittenQuery, cursorOptions, into, citusEs,
+    CitusExplainOneQuery(rewrittenQuery, cursorOptions, into, capturedEs,
                          distPlan->segmentedRewriteQuery, params, queryEnv);
 
-    char *citusPlanText = pstrdup(citusEs->str->data);
-    char *planLine = strtok(citusPlanText, "\n");
+    char *capturedPlanText = pstrdup(capturedEs->str->data);
+    char *planLine = strtok(capturedPlanText, "\n");
     while (planLine != NULL)
     {
         char *trimmed = planLine;
@@ -520,21 +669,21 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
          * strategy case: it's the real plan that actually runs on the
          * workers, so shown directly rather than reimplemented by hand.
          */
-        ExplainState *citusEs = NewExplainState();
-        citusEs->format = es->format;
-        citusEs->costs = es->costs;
-        citusEs->verbose = es->verbose;
-        citusEs->analyze = es->analyze;
-        citusEs->timing = es->timing;
-        citusEs->buffers = es->buffers;
-        citusEs->summary = es->summary;
-        citusEs->settings = es->settings;
-        citusEs->wal = es->wal;
+        ExplainState *capturedEs = NewExplainState();
+        capturedEs->format = es->format;
+        capturedEs->costs = es->costs;
+        capturedEs->verbose = es->verbose;
+        capturedEs->analyze = es->analyze;
+        capturedEs->timing = es->timing;
+        capturedEs->buffers = es->buffers;
+        capturedEs->summary = es->summary;
+        capturedEs->settings = es->settings;
+        capturedEs->wal = es->wal;
 
-        CitusExplainOneQuery(copyObject(query), cursorOptions, into, citusEs, queryString, params, queryEnv);
+        CitusExplainOneQuery(copyObject(query), cursorOptions, into, capturedEs, queryString, params, queryEnv);
 
-        char *citusPlanText = pstrdup(citusEs->str->data);
-        char *planLine = strtok(citusPlanText, "\n");
+        char *capturedPlanText = pstrdup(capturedEs->str->data);
+        char *planLine = strtok(capturedPlanText, "\n");
         while (planLine != NULL)
         {
             char *trimmed = planLine;
@@ -566,6 +715,29 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
     foreach(cell, multiPhaseExecutor->tasks)
     {
         ExecutorTask *task = (ExecutorTask *) lfirst(cell);
+        /* Save/restore es->indent around each task, rather than trusting a
+         * fixed delta at the bottom of this loop (the previous "es->indent
+         * -= 5") to exactly cancel out whatever ExplainOneTask did to it --
+         * it doesn't: ExplainOneTask's successful (localPlanText != NULL)
+         * path no longer mutates es->indent at all (see its own comment),
+         * and its fallback path (ExplainWorkerPlan, used when the live
+         * per-tile dispatch fails) does "es->indent += 6" with no matching
+         * decrement, so the net drift after one task varies by which branch
+         * it took -- for a SINGLE-task query, the very next thing to happen
+         * is ExplainCloseGroup, whose own indent math never cared, so this
+         * went unnoticed; for a genuinely two-task query (Self Tiling Scan
+         * + Neighbor Scan both present, e.g. a self-join eDwithin query
+         * that needs both same-tile and reshuffled-neighbor matches --
+         * reproduced directly), the second task's own indent had already
+         * been driven so far off (originally negative, since appendStringInfoSpaces
+         * silently prints nothing for a negative count) that its entire
+         * "-> Neighbor Scan:" section rendered completely flush-left,
+         * looking structurally disconnected from the first task's own,
+         * correctly-indented "-> Self Tiling Scan:" section just above it.
+         * Saving/restoring here guarantees every task in the loop starts
+         * from the identical baseline regardless of how many tasks came
+         * before it or which internal branch each one took. */
+        int savedIndent = es->indent;
         appendStringInfoSpaces(es->str, es->indent * indent_group + 2);
         appendStringInfo(es->str, "-> %s:\n", DatumGetCString(GetTaskType(task)));
         appendStringInfoSpaces(es->str, es->indent * indent_group + 8);
@@ -575,9 +747,141 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
         appendStringInfoSpaces(es->str, es->indent * indent_group + 10);
         appendStringInfo(es->str, "-> Task:\n");
         ExplainOneTask(task, distPlan->reshuffled_table_base, es, indent_group);
-        es->indent -= 5;
+        es->indent = savedIndent;
     }
 }
+
+/*
+ * NormalizeWhitespace returns a palloc'd copy of text with every run of
+ * whitespace (space/tab/newline/CR) collapsed to a single space, and
+ * leading/trailing whitespace trimmed. AppendFormattedQueryText's own
+ * clause-splitting needs this done FIRST: the query text it receives isn't
+ * always a clean single line this extension generated whole-cloth -- it's
+ * routinely built by splicing in verbatim substrings of whatever the user's
+ * OWN original query text looked like (see BuildSelfTilingScanQueryText and
+ * friends, which append the caller's own WHERE-clause text as-is), and a
+ * user who typed their query across multiple lines with their own leading
+ * indentation (e.g. this project's own BerlinMOD Query 6, one "AND ..."
+ * per line) leaves those embedded newlines and multi-space runs sitting
+ * verbatim inside the string AppendFormattedQueryText has to work with.
+ * Without normalizing first, those embedded raw newlines/extra spaces leak
+ * straight into the printed segments -- reproduced directly on Query 6: a
+ * segment ending in the ORIGINAL text's own embedded "\n" got this
+ * function's own appended "\n" tacked on right after it, printing a blank
+ * line with no content at all; and a later segment starting right after a
+ * user "AND ..." line's own 2-space indentation carried that raw 2-space
+ * prefix straight into the output instead of this function's own
+ * baseIndent, landing far to the left of every properly-indented line
+ * around it.
+ */
+static char *
+NormalizeWhitespace(const char *text)
+{
+    StringInfo out = makeStringInfo();
+    bool lastWasSpace = true; /* starts true so leading whitespace is dropped */
+    for (const char *p = text; *p != '\0'; p++)
+    {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        {
+            if (!lastWasSpace)
+                appendStringInfoChar(out, ' ');
+            lastWasSpace = true;
+        }
+        else
+        {
+            appendStringInfoChar(out, *p);
+            lastWasSpace = false;
+        }
+    }
+    while (out->len > 0 && out->data[out->len - 1] == ' ')
+        out->data[--out->len] = '\0'; /* drop a single trailing space left by trailing input whitespace */
+    return out->data;
+}
+
+/*
+ * AppendFormattedQueryText appends query to str as a conventionally
+ * SQL-formatted statement (each top-level clause -- FROM/JOIN/WHERE/AND --
+ * starting its own line, all at the SAME baseIndent, matching standard SQL
+ * style-guide layout) instead of a single unbroken line -- used for the
+ * "Query:" line specifically (see ExplainOneTask), where AppendWrappedIndentedText's
+ * plain character-column word-wrap turned out to still read as awkward/
+ * broken: it breaks wherever the column count happens to land, including
+ * mid-predicate (e.g. "... on t1.tripid <" / "t2.tripid WHERE ..."),
+ * which LOOKS like an indentation problem even though the leading
+ * whitespace itself is technically consistent. Breaking at real clause
+ * boundaries instead reads as an intentionally laid-out query, not a
+ * mid-sentence line wrap.
+ *
+ * Repeatedly finds the EARLIEST remaining occurrence of any of FROM/JOIN/
+ * WHERE/AND in a lowercased copy of the current cursor position (reusing
+ * FindKeywordToken, already used elsewhere in this codebase's own query-
+ * text rewriting for the identical whitespace-bounded, case-insensitive
+ * keyword-matching need), breaks the line there, and continues from that
+ * keyword. Since FindKeywordToken always returns the FIRST occurrence in
+ * whatever string it's handed, and cursor gets advanced to point exactly
+ * AT the keyword it just broke at, a naive "just search cursor again next
+ * iteration" would find that SAME keyword at position 0 forever, never
+ * reaching any LATER occurrence -- reproduced directly on this project's
+ * own BerlinMOD Query 6 (a chain of six "AND ..." conditions): only the
+ * FIRST "and" ever broke onto its own line, every one after it silently
+ * merged onto that same line since the search kept re-finding the first
+ * "and" it was already sitting on. Fixed by first checking whether cursor
+ * itself currently starts with one of these keywords and, if so, searching
+ * for the NEXT breakpoint only in the text AFTER that keyword's own
+ * length -- the segment actually printed still starts from the true
+ * cursor (so the keyword itself isn't dropped), only the SEARCH skips past
+ * it. "ON" is deliberately NOT a break keyword: a JOIN's own condition
+ * ("join x t2 on t1.a = t2.a") reads better staying on the JOIN's own line
+ * than split onto its own.
+ */
+static void
+AppendFormattedQueryText(StringInfo str, int baseIndent, const char *label, const char *query)
+{
+    static const char *breakKeywords[] = {"from", "join", "where", "and", NULL};
+    const char *cursor = NormalizeWhitespace(query);
+    bool firstSegment = true;
+
+    while (*cursor != '\0')
+    {
+        char *lowered = toLower((char *) cursor);
+
+        int skipLen = 0;
+        for (int i = 0; breakKeywords[i] != NULL; i++)
+        {
+            size_t kwLen = strlen(breakKeywords[i]);
+            if (strncmp(lowered, breakKeywords[i], kwLen) == 0 &&
+                (lowered[kwLen] == '\0' || lowered[kwLen] == ' '))
+            {
+                skipLen = (int) kwLen;
+                break;
+            }
+        }
+
+        char *earliest = NULL;
+        for (int i = 0; breakKeywords[i] != NULL; i++)
+        {
+            char *found = FindKeywordToken(lowered + skipLen, breakKeywords[i]);
+            if (found != NULL && (earliest == NULL || found < earliest))
+                earliest = found;
+        }
+
+        size_t segmentLen = (earliest != NULL) ? (size_t) (earliest - lowered) : strlen(cursor);
+        while (segmentLen > 0 && cursor[segmentLen - 1] == ' ')
+            segmentLen--; /* trim trailing space so each printed line ends cleanly */
+
+        appendStringInfoSpaces(str, baseIndent);
+        if (firstSegment && label != NULL)
+            appendStringInfoString(str, label);
+        appendBinaryStringInfo(str, cursor, segmentLen);
+        appendStringInfoChar(str, '\n');
+
+        if (earliest == NULL)
+            break;
+        cursor += (earliest - lowered);
+        firstSegment = false;
+    }
+}
+
 /*
  * ExplainOneTask prints the plan for a single, randomly-chosen tile of
  * `task`. Since colocate_shards() (see create_reshuffled_multirelation)
@@ -635,9 +939,12 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
                                        task->taskType, rand_tile);
     char *displayQuery = physicalQuery != NULL ? physicalQuery : logicalQuery;
 
-    appendStringInfoSpaces(es->str, es->indent * indent_group + 12);
-    appendStringInfo(es->str, "Query: %s\n", displayQuery);
-    appendStringInfoSpaces(es->str, es->indent * indent_group + 12);
+    /* A physical shard query easily runs 150-300+ characters on one line --
+     * AppendFormattedQueryText breaks it at real SQL clause boundaries
+     * (FROM/JOIN/WHERE/AND) instead of an arbitrary character column, so it
+     * reads as a deliberately laid-out query rather than a line wrapped
+     * mid-predicate. See that function's own comment. */
+    AppendFormattedQueryText(es->str, es->indent * indent_group + 12, "Query: ", displayQuery);
 
     char *localPlanText = physicalQuery != NULL ?
         ExplainOnHostingWorker(physicalQuery, taskNode) : NULL;
@@ -655,10 +962,41 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
         localPlanText = NULL;
     if (localPlanText != NULL)
     {
-        es->indent += 6;
-        appendStringInfoSpaces(es->str, es->indent * indent_group);
-        appendStringInfo(es->str, "%s\n", localPlanText);
-        es->indent -= 6;
+        /* localPlanText is multi-line (either jsonb_pretty()'s own
+         * indentation, or RenderLocalPlanTree's own per-depth indentation --
+         * see dmdb.explain_raw_local_plan). Every line gets the
+         * SAME base indent "Node:"/"Query:" themselves use just above
+         * (es->indent * indent_group + 12) -- two earlier versions of this
+         * both got it wrong in opposite directions: printing that base
+         * indent only once before the whole (already multi-line) block let
+         * every line after its own first embedded '\n' land flush at
+         * column 0, visually detached from the task it belongs to; a next
+         * attempt fixed that but computed a SEPARATE, deeper base
+         * (es->indent += 6 before multiplying) that put the plan's first
+         * line a disproportionate distance to the right of "Query:" instead
+         * of directly under it. Reusing the identical formula anchors the
+         * plan's first line right under "Query:", with the tree's own
+         * internal per-depth indentation (the "->"/two-space nesting)
+         * showing its actual shape from there. */
+        int baseIndent = es->indent * indent_group + 12;
+        appendStringInfoSpaces(es->str, baseIndent);
+        appendStringInfoString(es->str, "Local Plan:\n");
+        char *lineStart = localPlanText;
+        /* *lineStart != '\0' guard: RenderLocalPlanTree's own output always
+         * ends with a trailing '\n' (every recursive line, including the
+         * last, appends one) -- without this guard, the final split after
+         * that trailing newline is an empty tail string, which would still
+         * print one extra, content-less indented line before the loop
+         * naturally ends. */
+        while (lineStart != NULL && *lineStart != '\0')
+        {
+            char *lineEnd = strchr(lineStart, '\n');
+            size_t lineLen = (lineEnd != NULL) ? (size_t) (lineEnd - lineStart) : strlen(lineStart);
+            appendStringInfoSpaces(es->str, baseIndent);
+            appendBinaryStringInfo(es->str, lineStart, lineLen);
+            appendStringInfoChar(es->str, '\n');
+            lineStart = (lineEnd != NULL) ? lineEnd + 1 : NULL;
+        }
         return;
     }
 
@@ -666,11 +1004,74 @@ ExplainOneTask(ExecutorTask *task, STMultirelation *base,ExplainState *es, int i
     PlannedStmt *plan = distributed_planner(parse, logicalQuery, 0, NULL);
     instr_time planduration;
     INSTR_TIME_SET_ZERO(planduration);
-    es->indent += 6;
+
+    /*
+     * Captured into a separate ExplainState first (same pattern as
+     * ExplainSegmentedRewrite), not written directly into es -- this
+     * fallback only runs when GetPhysicalTileQuery couldn't find a single
+     * physical tile to show (see this function's own top comment: the query
+     * needs a cross-node repartition). Capturing first lets the output below
+     * keep the plan's own nodes, structure and cost estimates while leaving
+     * out the executor bookkeeping entries (job and task-count lines) that
+     * don't describe the plan itself.
+     */
+    ExplainState *capturedEs = NewExplainState();
+    capturedEs->format = es->format;
+    capturedEs->costs = es->costs;
+    capturedEs->verbose = es->verbose;
+    capturedEs->analyze = es->analyze;
+    capturedEs->timing = es->timing;
+    capturedEs->buffers = es->buffers;
+    capturedEs->summary = es->summary;
+    capturedEs->settings = es->settings;
+    capturedEs->wal = es->wal;
+
     DestReceiver *tupleStoreDest = CreateTuplestoreDestReceiver();
-    ExplainWorkerPlan(plan, tupleStoreDest, es, logicalQuery, NULL, NULL,
+    ExplainWorkerPlan(plan, tupleStoreDest, capturedEs, logicalQuery, NULL, NULL,
                       &planduration);
-    ExplainEndOutput(es);
+    ExplainEndOutput(capturedEs);
+
+    /* Same base indent "Node:"/"Query:" themselves use just above (this
+     * function's own established formula) -- keeps this fallback's output
+     * visually anchored under the task it belongs to, matching the
+     * localPlanText branch above. No matching "es->indent -=" needed (this
+     * is the last statement in the function): ExplainPlanStrategies' own
+     * loop already saves/restores es->indent around this whole call
+     * regardless of which branch ran. */
+    int fallbackBaseIndent = es->indent * indent_group + 12;
+    char *capturedPlanText = pstrdup(capturedEs->str->data);
+    char *planLine = strtok(capturedPlanText, "\n");
+    while (planLine != NULL)
+    {
+        char *trimmed = planLine;
+        while (*trimmed == ' ')
+            trimmed++;
+        /* Skip a leading "->  " (a plan-tree connector, not part of the
+         * node's own name) before matching -- these entries appear either
+         * as a bare node name or preceded by a connector, depending on tree
+         * depth/position. */
+        char *afterArrow = trimmed;
+        if (strncmp(afterArrow, "->", 2) == 0)
+        {
+            afterArrow += 2;
+            while (*afterArrow == ' ')
+                afterArrow++;
+        }
+        bool isBookkeepingLine =
+            strncmp(afterArrow, "Custom Scan (Citus Adaptive)", strlen("Custom Scan (Citus Adaptive)")) == 0 ||
+            strncmp(afterArrow, "MapMergeJob", strlen("MapMergeJob")) == 0 ||
+            strncmp(trimmed, "Map Task Count:", strlen("Map Task Count:")) == 0 ||
+            strncmp(trimmed, "Merge Task Count:", strlen("Merge Task Count:")) == 0 ||
+            strncmp(trimmed, "Task Count: 1", strlen("Task Count: 1")) == 0 ||
+            strncmp(trimmed, "Tasks Shown: None, not supported for re-partition queries",
+                   strlen("Tasks Shown: None, not supported for re-partition queries")) == 0;
+        if (!isBookkeepingLine)
+        {
+            appendStringInfoSpaces(es->str, fallbackBaseIndent);
+            appendStringInfo(es->str, "%s\n", planLine);
+        }
+        planLine = strtok(NULL, "\n");
+    }
 }
 
 /*
@@ -897,12 +1298,31 @@ ExplainOnHostingWorker(char *physicalQuery, TaskNode *taskNode)
         elog(ERROR, "Could not connect to database using SPI");
     }
 
+    /* dmdb.explain_raw_local_plan (off by default): the indented,
+     * Postgres-EXPLAIN-TEXT-style tree (RenderLocalPlanTree,
+     * sql/helper_functions/explain_visualization.sql) is what shows by
+     * default (flag unset or explicitly "off"); SET ... = on switches to
+     * the raw jsonb_pretty() JSON dump instead. (result::jsonb)->0->'Plan':
+     * result is EXPLAIN (FORMAT JSON)'s own output text, "[{\"Plan\":
+     * {...}}]" -- ->0 unwraps the single-element array FORMAT JSON always
+     * produces, ->'Plan' reaches the actual plan node RenderLocalPlanTree
+     * expects. */
+    const char *rawPlanFlag = GetConfigOption("dmdb.explain_raw_local_plan", true, false);
+    bool showRawJson = (rawPlanFlag != NULL && strcmp(rawPlanFlag, "on") == 0);
+
     StringInfo dispatchQuery = makeStringInfo();
-    appendStringInfo(dispatchQuery,
-                     "SELECT jsonb_pretty(result::jsonb) FROM run_command_on_workers(%s) "
-                     "WHERE nodename = %s AND nodeport = %d AND success",
-                     quote_literal_cstr(explainCommandText),
-                     quote_literal_cstr(targetNode), taskNode->port);
+    if (showRawJson)
+        appendStringInfo(dispatchQuery,
+                         "SELECT jsonb_pretty(result::jsonb) FROM run_command_on_workers(%s) "
+                         "WHERE nodename = %s AND nodeport = %d AND success",
+                         quote_literal_cstr(explainCommandText),
+                         quote_literal_cstr(targetNode), taskNode->port);
+    else
+        appendStringInfo(dispatchQuery,
+                         "SELECT RenderLocalPlanTree((result::jsonb)->0->'Plan') FROM run_command_on_workers(%s) "
+                         "WHERE nodename = %s AND nodeport = %d AND success",
+                         quote_literal_cstr(explainCommandText),
+                         quote_literal_cstr(targetNode), taskNode->port);
     spi_result = SPI_execute(dispatchQuery->data, true, 1);
 
     char *planText = NULL;

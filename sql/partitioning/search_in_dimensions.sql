@@ -1,3 +1,19 @@
+/*****************************************************************************
+ *
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
+ *
+ * DistributedMobilityDB is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
+ *
+ *****************************************************************************/
+
 ----------------------------------------------------------------------------------------------------------------------
 -- Granularity-aware bucket assignment (equal row count vs. equal weighted count)
 ----------------------------------------------------------------------------------------------------------------------
@@ -43,7 +59,11 @@ DECLARE
 BEGIN
     SELECT pg_total_relation_size(table_name_in::regclass) INTO table_size;
     SELECT pg_size_bytes(current_setting('shared_buffers')) INTO shared_buffers_size;
-    IF table_size > shared_buffers_size THEN
+    -- dmdb.verbose_progress (off by default, same GUC RunQueryExecutor's own
+    -- reshuffle/timing INFO messages check): this warning is noise for most
+    -- users, but recoverable via `SET dmdb.verbose_progress = on` for
+    -- anyone actually tuning shared_buffers for a distribution run.
+    IF table_size > shared_buffers_size AND current_setting('dmdb.verbose_progress', true) = 'on' THEN
         RAISE WARNING 'shared_buffers (%) is smaller than %''s on-disk size (%) -- tile generation and the segmentation/allocation step both repeatedly re-scan this table, so a larger shared_buffers (at least %, ideally more headroom) may significantly speed up distribution. This can only be changed via postgresql.conf/ALTER SYSTEM plus a server restart -- it cannot be set for just this session.',
             pg_size_pretty(shared_buffers_size), table_name_in, pg_size_pretty(table_size), pg_size_pretty(table_size);
     END IF;
