@@ -35,7 +35,6 @@ DECLARE
     yendVal float;
     dim_role integer;
     result text;
-    org_table_name_in text;
     tile_numShapes integer;
 BEGIN
     start_time := clock_timestamp();
@@ -46,19 +45,24 @@ BEGIN
     -- Determine how to partition the table
     IF tiling.internaltype in ('instant', 'point') THEN
         tiling.segmentation := FALSE;
-    ELSIF tiling.internaltype in ('linestring', 'polygon', 'multilinestring', 'multipolygon', 'sequence','sequenceset') THEN
-        org_table_name_in := table_name_in;
-        IF tiling.granularity = 'point-based' THEN
-            -- Generate a new temporary distributed table to store the object points
-            PERFORM create_temporary_points_table(table_name_in, tiling, concat(table_name_in , '_temp'));
-            table_name_in := concat(table_name_in , '_temp');
-            IF tiling.isMobilityDB THEN
-                tiling.internaltype := 'instant';
-            ELSE
-                tiling.internaltype := 'point';
-            END IF;
-        END IF;
     END IF;
+    -- Previously, granularity = 'point-based' exploded table_name_in into a
+    -- one-row-per-point/instant temporary table here (create_temporary_
+    -- points_table) and switched tiling.internaltype to 'instant'/'point',
+    -- so every step below would compute against that exploded table
+    -- instead. Removed: it was pure overhead even when it did run (rarely,
+    -- before tilingGranularityDetection was fixed to correctly report
+    -- 'point-based' for this table shape instead of nearly always
+    -- reporting 'shape-based') -- BinarySearch's own targetsPointCount
+    -- (search_in_dimensions.sql) and the "Get tile information" section
+    -- below both already compute point counts (numInstants(atStbox(...))/
+    -- st_npoints(st_intersection(...))) directly against the original
+    -- sequence(set)/linestring/polygon/etc table, with no need to
+    -- pre-explode it into a separate points table at all -- confirmed
+    -- directly: exploding a 230-row/835,635-point AIS table into an
+    -- 835,635-row temporary table before tiling even started was the
+    -- actual cause of a real slowdown once the granularity label started
+    -- correctly triggering this path.
 
     -- Partition data
     IF tiling.isMobilityDB THEN
