@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -294,6 +296,70 @@ FindIdentifierToken(const char *lowered, const char *identifier)
         if (precededByBoundary && followedByBoundary)
             return (char *) cursor;
         cursor++;
+    }
+    return NULL;
+}
+
+/*
+ * FindWhereOfRelationLevel locates the WHERE clause belonging to the query
+ * level that declares relName/alias in its FROM list -- see the header
+ * comment. Needed for a join written inside a CTE or subquery (e.g.
+ * BerlinMOD Q10, a self-join inside "WITH Temp AS (...)"): its own WHERE is
+ * nested one paren level down, so neither the first "where" in the text nor
+ * the top-level one is necessarily the right place to add a condition
+ * referencing that join's aliases.
+ */
+extern char *
+FindWhereOfRelationLevel(const char *lowered, const char *relName, const char *alias)
+{
+    size_t relLen = strlen(relName);
+    size_t aliasLen = strlen(alias);
+    const char *cursor = lowered;
+    char *relPos;
+    while ((relPos = FindIdentifierToken(cursor, relName)) != NULL)
+    {
+        /* relName must be followed by its alias ("t1" or "as t1"), unless
+         * the query refers to the table by its own name (no alias). */
+        const char *p = relPos + relLen;
+        bool matched = false;
+        if (strcmp(relName, alias) == 0)
+            matched = true;
+        else
+        {
+            while (isspace((unsigned char) *p))
+                p++;
+            if (strncmp(p, "as", 2) == 0 && isspace((unsigned char) p[2]))
+            {
+                p += 2;
+                while (isspace((unsigned char) *p))
+                    p++;
+            }
+            matched = strncmp(p, alias, aliasLen) == 0 &&
+                      !(isalnum((unsigned char) p[aliasLen]) || p[aliasLen] == '_');
+        }
+        if (matched)
+        {
+            /* Scan forward from the FROM item, staying on its own query
+             * level: deeper parens (function calls, subqueries) are skipped,
+             * and leaving the level (an unmatched ')') ends the search. */
+            int level = 0;
+            for (const char *q = relPos; *q != '\0'; q++)
+            {
+                if (*q == '(')
+                    level++;
+                else if (*q == ')')
+                {
+                    if (--level < 0)
+                        return NULL;   /* this query level ended without a WHERE */
+                }
+                else if (level == 0 && strncmp(q, "where", 5) == 0 &&
+                         (q == lowered || isspace((unsigned char) q[-1])) &&
+                         isspace((unsigned char) q[5]))
+                    return (char *) q;
+            }
+            return NULL;
+        }
+        cursor = relPos + relLen;
     }
     return NULL;
 }
