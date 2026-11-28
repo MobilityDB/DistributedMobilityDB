@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -66,6 +68,15 @@ extern char *FindTopLevelKeywordToken(const char *lowered, const char *keyword);
  * lowercased; `identifier` must already be lowercase.
  */
 extern char *FindIdentifierToken(const char *lowered, const char *identifier);
+
+/*
+ * Finds the WHERE keyword of the SELECT that declares relName (as
+ * "relName alias" or "relName AS alias") in its FROM list: the first
+ * whitespace-bounded "where" after that FROM item at the same paren depth,
+ * before that query level closes. NULL when the FROM item or such a WHERE
+ * isn't found. `lowered` must already be lowercased; relName and alias too.
+ */
+extern char *FindWhereOfRelationLevel(const char *lowered, const char *relName, const char *alias);
 
 /* True if val is a NULL/zero Datum (no value set). */
 extern bool IsDatumEmpty(Datum val);
