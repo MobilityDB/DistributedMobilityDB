@@ -129,15 +129,16 @@ AddNonStRteTilingKey(Rte *tbl, Alias *alias ,char * query_string)
         CitusRteNode *citusRteNode = (CitusRteNode *)tbl->rte;
         RangeTblEntry * cell = (RangeTblEntry *) lfirst(citusRteNode->rangeTableCell);
         StringInfo tmp = makeStringInfo();
-        StringInfo task_prep = makeStringInfo();
-        appendStringInfo(tmp,"%s.%s", Var_Schema, citusRteNode->reshuffledTable);
-        appendStringInfo(task_prep, "%s",replaceWord((char *)query_string,
-                                                     get_rel_name(cell->relid), tmp->data));
-
-        resetStringInfo(tmp);
+        char *relName = get_rel_name(cell->relid);
+        /* Same order as AddTilingKey: splice the condition into the right
+         * query level first, then swap in the reshuffled table. */
         appendStringInfo(tmp, "WHERE %s.%s = %s.%s AND", cell->alias->aliasname, Var_Catalog_Tile_Key,
                          alias->aliasname, Var_Catalog_Tile_Key);
-        return CStringGetDatum(replaceWord( replaceWord(task_prep->data,"where", tmp->data), ";", " "));
+        char *spliced = SpliceTileKeyCondition(query_string, relName, cell->alias->aliasname, tmp->data);
+
+        resetStringInfo(tmp);
+        appendStringInfo(tmp,"%s.%s", Var_Schema, citusRteNode->reshuffledTable);
+        return CStringGetDatum(replaceWord(replaceWord(spliced, relName, tmp->data), ";", " "));
     }
     return 0;
 }
