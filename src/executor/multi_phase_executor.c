@@ -2340,8 +2340,21 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
     }
     /* Loop though the post processing tasks */
     if (generalScan->length == 0)
-        appendStringInfo(generalScan->query_string,"%s",
-                         distPlan->postProcessing->worker);
+    {
+        /* Full scan (no strategy): the same distinct-row count as above,
+         * applied to the single pushed-down query. */
+        char *keyedWorker = countKeys != NULL ?
+            ReplaceTopLevelSelectList(distPlan->postProcessing->worker, countKeys) : NULL;
+        if (keyedWorker != NULL)
+        {
+            appendStringInfoString(generalScan->query_string,
+                                   BuildDistinctRowCount(keyedWorker, countResultName));
+            countedDistinctRows = true;
+        }
+        else
+            appendStringInfo(generalScan->query_string,"%s",
+                             distPlan->postProcessing->worker);
+    }
     foreach(cell, multiPhaseExecutor->coordTasks)
     {
         ExecutorTask *task = (ExecutorTask *) lfirst(cell);
