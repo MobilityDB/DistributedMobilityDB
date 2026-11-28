@@ -35,6 +35,7 @@ static char *BuildRecombinedFuncCall(const char *finalOp, const char *combinerOp
 static bool ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
                                 char **coreFuncName, char **coreFinalOp, char **coreCombinerOp,
                                 List **wrapperFuncNames);
+static bool SortClauseIsSafeGroupColOnly(Query *parse, STMultirelation *table, List *referenceTableRelids);
 
 /*
  * TargetEntryReferencesGroupCol reports whether te's expression is a plain
@@ -87,6 +88,59 @@ TargetEntryReferencesSafePassthroughColumn(TargetEntry *te, Query *parse,
     Var *var = (Var *) te->expr;
     RangeTblEntry *varRte = rt_fetch(var->varno, parse->rtable);
     return list_member_oid(referenceTableRelids, varRte->relid);
+}
+
+/*
+ * SortClauseIsSafeGroupColOnly reports whether EVERY sort key in parse's own
+ * ORDER BY is a plain reference to table's groupCol (matching
+ * TargetEntryReferencesGroupCol's own definition of "safe pass-through"
+ * column) -- used by RewriteSegmentedDistFuncCalls to allow an ORDER BY
+ * through instead of unconditionally bailing out whenever one is present at
+ * all (see that function's own comment for the full reasoning): ORDER BY on
+ * the SAME column the rewrite already GROUPs BY on is always valid and
+ * unambiguous after the rewrite, unlike ORDER BY on any other/rewritten
+ * expression, which this still correctly rejects. Vacuously true when
+ * there's no ORDER BY at all (parse->sortClause == NIL).
+ *
+ * Deliberately checks ALL of parse->targetList, including resjunk entries:
+ * "ORDER BY tripid" where tripid isn't itself in the SELECT list is valid
+ * SQL -- Postgres parses that into a hidden, resjunk TargetEntry rather
+ * than a visible one, and that's exactly the shape this fix needs to
+ * recognize (confirmed directly: the query this fix was built for --
+ * "select numinstants(trip), length(trip) from trips_6t where vehicleid=1
+ * order by tripid" -- never projects tripid in its SELECT list at all).
+ *
+ * referenceTableRelids widens "safe" the same way
+ * TargetEntryReferencesSafePassthroughColumn does: a sort key referencing
+ * any column of a joined Citus reference table is just as safe as one
+ * referencing table's own groupCol, since a reference table's data is
+ * identical on every one of table's own tiles regardless of which
+ * fragment produced a given output row. Pass NIL when there's no
+ * reference-table join to consider (behaves exactly as before).
+ */
+static bool
+SortClauseIsSafeGroupColOnly(Query *parse, STMultirelation *table, List *referenceTableRelids)
+{
+    ListCell *sortCell;
+    foreach(sortCell, parse->sortClause)
+    {
+        SortGroupClause *sortGroupClause = (SortGroupClause *) lfirst(sortCell);
+        TargetEntry *matchedEntry = NULL;
+        ListCell *targetEntryCell;
+        foreach(targetEntryCell, parse->targetList)
+        {
+            TargetEntry *te = (TargetEntry *) lfirst(targetEntryCell);
+            if (te->ressortgroupref == sortGroupClause->tleSortGroupRef)
+            {
+                matchedEntry = te;
+                break;
+            }
+        }
+        if (matchedEntry == NULL ||
+            !TargetEntryReferencesSafePassthroughColumn(matchedEntry, parse, table, referenceTableRelids))
+            return false;
+    }
+    return true;
 }
 
 /*
@@ -513,7 +567,25 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
      * arbitrary ORDER BY/HAVING expression via text substitution.
      */
     char *loweredTail = lowered + fromOffset;
-    if (FindKeywordToken(loweredTail, "order by") != NULL || FindKeywordToken(loweredTail, "having") != NULL)
+    if (FindKeywordToken(loweredTail, "having") != NULL)
+        return NULL;
+
+    /*
+     * ORDER BY is handled the same cautious way, EXCEPT for one safe,
+     * common case this used to reject outright: ordering by the table's own
+     * groupCol (e.g. "ORDER BY tripid") -- the exact column this rewrite
+     * already GROUPs BY on, so it stays valid and unambiguous no matter how
+     * the SELECT-list expressions themselves got rewritten. Any OTHER sort
+     * key (referencing a rewritten dist-func expression, or any other plain
+     * column) still bails out exactly as before -- SortClauseIsSafeGroupColOnly
+     * is what tells the two apart. Reproduced directly: "select
+     * numinstants(trip), length(trip) from trips_6t where vehicleid=1 order
+     * by tripid" used to skip this rewrite purely because it had an ORDER
+     * BY at all, silently returning one row per tile-fragment (each with a
+     * partial, wrong numinstants/length) instead of one true row per trip.
+     */
+    char *orderByToken = FindKeywordToken(loweredTail, "order by");
+    if (orderByToken != NULL && !SortClauseIsSafeGroupColOnly(parse, table, referenceTableRelids))
         return NULL;
 
     /*
@@ -524,41 +596,75 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
      * instead of appending GROUP BY unconditionally at the very end, which
      * produced invalid SQL ("... LIMIT 2 GROUP BY tripid" -> syntax error).
      */
-    char *splitPos = NULL;
     const char *boundaryMarkers[] = { "limit", "offset" };
-    for (int i = 0; i < 2; i++)
-    {
-        char *found = FindKeywordToken(loweredTail, boundaryMarkers[i]);
-        if (found != NULL && (splitPos == NULL || found < splitPos))
-            splitPos = found;
-    }
-
     char *core;
+    char *orderByText = "";
     char *suffix;
-    if (splitPos != NULL)
+    if (orderByToken != NULL)
     {
-        size_t coreLen = splitPos - loweredTail;
+        size_t coreLen = orderByToken - loweredTail;
         core = palloc(coreLen + 1);
         memcpy(core, query_string + fromOffset, coreLen);
         core[coreLen] = '\0';
-        suffix = pstrdup(query_string + fromOffset + coreLen);
+
+        char *splitPos = NULL;
+        for (int i = 0; i < 2; i++)
+        {
+            char *found = FindKeywordToken(orderByToken, boundaryMarkers[i]);
+            if (found != NULL && (splitPos == NULL || found < splitPos))
+                splitPos = found;
+        }
+
+        size_t orderByOffset = orderByToken - lowered;
+        if (splitPos != NULL)
+        {
+            size_t orderByLen = splitPos - orderByToken;
+            orderByText = palloc(orderByLen + 1);
+            memcpy(orderByText, query_string + orderByOffset, orderByLen);
+            orderByText[orderByLen] = '\0';
+            suffix = pstrdup(query_string + orderByOffset + orderByLen);
+        }
+        else
+        {
+            orderByText = pstrdup(query_string + orderByOffset);
+            suffix = "";
+        }
     }
     else
     {
-        core = pstrdup(query_string + fromOffset);
-        suffix = "";
+        char *splitPos = NULL;
+        for (int i = 0; i < 2; i++)
+        {
+            char *found = FindKeywordToken(loweredTail, boundaryMarkers[i]);
+            if (found != NULL && (splitPos == NULL || found < splitPos))
+                splitPos = found;
+        }
+
+        if (splitPos != NULL)
+        {
+            size_t coreLen = splitPos - loweredTail;
+            core = palloc(coreLen + 1);
+            memcpy(core, query_string + fromOffset, coreLen);
+            core[coreLen] = '\0';
+            suffix = pstrdup(query_string + fromOffset + coreLen);
+        }
+        else
+        {
+            core = pstrdup(query_string + fromOffset);
+            suffix = "";
+        }
     }
 
     /* Strip a trailing ";"/whitespace from whichever piece ends up last, so the constructed query stays valid SQL. */
-    char *last = (suffix[0] != '\0') ? suffix : core;
+    char *last = (suffix[0] != '\0') ? suffix : (orderByText[0] != '\0' ? orderByText : core);
     size_t lastLen = strlen(last);
     while (lastLen > 0 && (last[lastLen - 1] == ';' || isspace((unsigned char) last[lastLen - 1])))
         last[--lastLen] = '\0';
 
     StringInfo newQuery = makeStringInfo();
-    appendStringInfo(newQuery, "select %s %s group by %s.%s%s %s",
+    appendStringInfo(newQuery, "select %s %s group by %s.%s%s %s %s",
                      selectList->data, core, groupColAlias, catalog->groupCol,
-                     groupByExtra->data, suffix);
+                     groupByExtra->data, orderByText, suffix);
     if (explainNotesOut != NULL)
         *explainNotesOut = explainNotes->data;
     if (postProcessingNotesOut != NULL && postProcessingFuncNames != NIL)
