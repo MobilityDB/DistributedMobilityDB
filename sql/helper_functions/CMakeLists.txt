@@ -3,6 +3,7 @@ SET(LOCAL_FILES
         colocation_utils.sql
         catalog_info_check.sql
         catalog_cleanup.sql
+        explain_visualization.sql
         )
 
 foreach (f ${LOCAL_FILES})
