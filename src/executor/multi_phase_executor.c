@@ -2241,6 +2241,11 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
      * only then are the rows counted (BuildDistinctRowCount). Checked up
      * front for every arm, so a query is either handled this way as a whole
      * or not at all. */
+    /* Per-strategy partial aggregates (e.g. one partial count per arm) are
+     * combined with UNION ALL, not UNION, when a coordinator FINALScan
+     * combines them afterwards: UNION would merge two arms whose partial
+     * values happen to be equal (e.g. 10 and 10) into a single row. */
+    bool combinesPartialAggregates = list_length(distPlan->postProcessing->distfuns) > 0;
     char *countResultName = CountOnlyResultName(distPlan);
     char *countKeys = countResultName != NULL ? SegmentedKeyList(distPlan) : NULL;
     bool countedDistinctRows = false;
@@ -2284,7 +2289,8 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
         if (strategy == NonColocation)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
                              KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, NeighborTilingScan)), countKeys));
             generalScan->length++;
@@ -2292,7 +2298,8 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
         else if (strategy == Colocation)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
                              KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, SelfTilingScan)), countKeys));
             generalScan->length++;
@@ -2300,7 +2307,8 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
         else if (strategy == PredicatePushDown)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
                              KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, PushDownScan)), countKeys));
             generalScan->length++;
