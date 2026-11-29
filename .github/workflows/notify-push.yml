@@ -1,0 +1,45 @@
+name: Notify on push
+
+# Emails @mbakli (via a comment on the "Push notifications" issue) about every
+# push to any branch by someone else. Uses only the built-in GITHUB_TOKEN.
+
+on:
+  push:
+    branches: [ "**" ]
+
+permissions:
+  issues: write
+
+jobs:
+  notify:
+    if: github.actor != 'mbakli'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment on the push-notifications issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const payload = context.payload;
+            const branch = context.ref.replace('refs/heads/', '');
+            const title = 'Push notifications';
+
+            const commits = (payload.commits || [])
+              .map(c => `- [\`${c.id.substring(0, 7)}\`](${c.url}) ${c.message.split('\n')[0]} (${c.author.name})`)
+              .join('\n');
+            const kind = payload.deleted ? ' (branch deleted)' : (payload.forced ? ' (force push)' : '');
+
+            const open = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open' });
+            let issue = open.find(i => i.title === title && !i.pull_request);
+            if (!issue) {
+              issue = (await github.rest.issues.create({
+                owner, repo, title,
+                body: 'One comment per push to this repository, added by the "Notify on push" workflow.',
+              })).data;
+            }
+
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: issue.number,
+              body: `@mbakli push to \`${branch}\` by **${context.actor}**${kind}\n\n` +
+                    `${commits || '_no new commits_'}\n\n[Compare changes](${payload.compare})`,
+            });
