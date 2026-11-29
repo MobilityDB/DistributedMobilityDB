@@ -86,7 +86,7 @@ static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
 static char *ReplaceTopLevelSelectList(const char *query, const char *selectList);
 static STMultirelationCatalog *SegmentedCatalogForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
 static char *CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan);
-static char *BuildDistinctRowCount(const char *keyedQuery, const char *resultName);
+static char *BuildDistinctRowCount(const char *keyedQuery, const char *selectList);
 static char *KeyedArmOrSelf(char *armText, const char *countKeys);
 
 
@@ -2218,17 +2218,18 @@ CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan)
 }
 
 /*
- * BuildDistinctRowCount wraps keyedQuery (per-tile results projecting only
- * SegmentedKeyList's identifiers) so the coordinator removes duplicate
- * identifiers -- the same original row or pair of rows reported by more
- * than one piece or tile -- before counting what remains.
+ * BuildDistinctRowCount wraps keyedQuery (per-tile results projecting
+ * SegmentedKeyList's identifiers, plus any columns the counts need) so the
+ * coordinator removes duplicate identifiers -- the same original row or pair
+ * of rows reported by more than one piece or tile -- before computing the
+ * counts in selectList over what remains.
  */
 static char *
-BuildDistinctRowCount(const char *keyedQuery, const char *resultName)
+BuildDistinctRowCount(const char *keyedQuery, const char *selectList)
 {
     StringInfo result = makeStringInfo();
-    appendStringInfo(result, "SELECT count(*) AS %s FROM (SELECT DISTINCT * FROM (%s) AS dmdb_keyed) AS dmdb_rows",
-                     quote_identifier(resultName), keyedQuery);
+    appendStringInfo(result, "SELECT %s FROM (SELECT DISTINCT * FROM (%s) AS dmdb_keyed) AS dmdb_rows",
+                     selectList, keyedQuery);
     return result->data;
 }
 
@@ -2277,6 +2278,8 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
      * values happen to be equal (e.g. 10 and 10) into a single row. */
     bool combinesPartialAggregates = list_length(distPlan->postProcessing->distfuns) > 0;
     char *countResultName = CountOnlyResultName(distPlan);
+    char *countSelectList = countResultName != NULL ?
+        psprintf("count(*) AS %s", quote_identifier(countResultName)) : NULL;
     char *countKeys = countResultName != NULL ? SegmentedKeyList(distPlan) : NULL;
     bool countedDistinctRows = false;
     foreach(cell, distPlan->strategies)
@@ -2360,7 +2363,7 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
      * rows have already been consumed by the inner aggregate anyway. */
     if (countKeys != NULL && generalScan->length > 0)
     {
-        char *counted = BuildDistinctRowCount(generalScan->query_string->data, countResultName);
+        char *counted = BuildDistinctRowCount(generalScan->query_string->data, countSelectList);
         resetStringInfo(generalScan->query_string);
         appendStringInfoString(generalScan->query_string, counted);
         countedDistinctRows = true;
@@ -2386,7 +2389,7 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
         if (keyedWorker != NULL)
         {
             appendStringInfoString(generalScan->query_string,
-                                   BuildDistinctRowCount(keyedWorker, countResultName));
+                                   BuildDistinctRowCount(keyedWorker, countSelectList));
             countedDistinctRows = true;
         }
         else
