@@ -17,7 +17,6 @@
 #include "postgres.h"
 #include "planner/predicate_management.h"
 #include "optimizer/planner.h"
-#include "liblwgeom.h"
 #include "general/spatiotemporal_processing.h"
 #include <utils/timestamp.h>
 #include <utils/builtins.h>
@@ -193,9 +192,9 @@ get_query_range(STMultirelations *tbls, Node *clause)
         Node *dist_node = (Node *) lfirst(arg);
         if (IsA(dist_node, Const))
         {
-            /* TODO: replace the GBOX with STBOX when I fix the conflicts caused by meos.h */
-            GBOX * gbox = S_BOX_PTR(((Const *)dist_node)->constvalue);
-            return BOX_GET_DATUM(gbox);
+            /* The search box is passed on as the constant's own Datum (no
+             * PostGIS GBOX cast needed: none of its fields are read here). */
+            return ((Const *) dist_node)->constvalue;
         }
     }
     return 0;
