@@ -29,6 +29,14 @@ extern List *ListSpatiotemporalOperations(Node * equals);
 /* Returns a copy of s with the first occurrence of oldW replaced by newW. */
 extern char *replaceWord( char* s,  char* oldW,  char* newW);
 
+/*
+ * Returns a palloc'd copy of query without its trailing statement
+ * terminator(s): any ';' and whitespace at the very end. Unlike
+ * replaceWord(query, ";", " "), a ';' anywhere else -- e.g. inside a string
+ * literal such as 'SRID=3857;STBOX X(...)' -- is left untouched.
+ */
+extern char *StripTrailingSemicolons(const char *query);
+
 /* Returns the substring of str strictly between markers p1 and p2. */
 extern char *extract_between(const char *str, const char *p1, const char *p2);
 
