@@ -84,6 +84,7 @@ static char *StripTrailingOrderBy(const char *queryText);
 static char *GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
 static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
 static char *ReplaceTopLevelSelectList(const char *query, const char *selectList);
+static STMultirelationCatalog *SegmentedCatalogForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
 static char *CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan);
 static char *BuildDistinctRowCount(const char *keyedQuery, const char *resultName);
 static char *KeyedArmOrSelf(char *armText, const char *countKeys);
@@ -2134,6 +2135,28 @@ ReplaceTopLevelSelectList(const char *query, const char *selectList)
     appendStringInfo(result, " %s ", selectList);
     appendStringInfoString(result, query + (fromPos - lowered));
     return result->data;
+}
+
+/*
+ * SegmentedCatalogForRelid returns the catalog entry of relid among the
+ * query's spatiotemporal (STRte) tables, or NULL if relid isn't one of them.
+ */
+static STMultirelationCatalog *
+SegmentedCatalogForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid)
+{
+    ListCell *tblCell;
+    if (distPlan->tablesList == NULL)
+        return NULL;
+    foreach(tblCell, distPlan->tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(tblCell);
+        if (rteNode->RteType != STRte)
+            continue;
+        STMultirelation *table = (STMultirelation *) rteNode->rte;
+        if (table->catalogTableInfo.table_oid == relid)
+            return &table->catalogTableInfo;
+    }
+    return NULL;
 }
 
 /*
