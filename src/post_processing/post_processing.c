@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -65,7 +67,7 @@ RewriterDistFuncs(Query *parse, PostProcessing *postProcessing, const char *quer
     postProcessing->coordinatorLevelOperator->intermediateOp = NIL;
     postProcessing->coordinatorLevelOperator->finalOp = NIL;
     StringInfo worker = makeStringInfo();
-    appendStringInfo(worker, "%s", replaceWord(toLower((char *)query_string), ";", " "));
+    appendStringInfo(worker, "%s", StripTrailingSemicolons(toLower((char *)query_string)));
     /* Add them in a list and parse them in the executor */
     foreach(cell, postProcessing->distfuns)
     {
