@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -18,6 +20,8 @@
 #include "liblwgeom.h"
 #include "general/spatiotemporal_processing.h"
 #include <utils/timestamp.h>
+#include <utils/builtins.h>
+#include <catalog/pg_type_d.h>
 
 
 static float GetDistanceVal(Node *node);
@@ -81,20 +85,47 @@ IsIntersectionOperation(Oid operationId)
     return heapTupleIsValid;
 }
 
+/*
+ * NumericConstValue reads node as a number when it is a non-null constant of
+ * a numeric type, converting it properly from its own type. Any other
+ * constant (e.g. a geometry, an stbox) is not a distance threshold and is
+ * rejected rather than reinterpreted as a float.
+ */
+static bool
+NumericConstValue(Node *node, float8 *value)
+{
+    if (!IsA(node, Const) || ((Const *) node)->constisnull)
+        return false;
+    Const *c = (Const *) node;
+    switch (c->consttype)
+    {
+        case FLOAT8OID: *value = DatumGetFloat8(c->constvalue); return true;
+        case FLOAT4OID: *value = (float8) DatumGetFloat4(c->constvalue); return true;
+        case INT2OID:   *value = (float8) DatumGetInt16(c->constvalue); return true;
+        case INT4OID:   *value = (float8) DatumGetInt32(c->constvalue); return true;
+        case INT8OID:   *value = (float8) DatumGetInt64(c->constvalue); return true;
+        case NUMERICOID:
+            *value = DatumGetFloat8(DirectFunctionCall1(numeric_float8, c->constvalue));
+            return true;
+        default:
+            return false;
+    }
+}
+
 static float
 GetDistanceVal(Node *node)
 {
     Oid oid;
     List *args;
     ListCell *arg;
+    float8 value;
 
     if (!GetPredicateOidAndArgs(node, &oid, &args))
         return 0;
     foreach(arg, args)
     {
-        Node *dist_node = (Node *) lfirst(arg);
-        if (IsA(dist_node, Const))
-            return DatumGetFloat8(((Const *)dist_node)->constvalue);
+        if (NumericConstValue((Node *) lfirst(arg), &value))
+            return (float) value;
     }
     return 0;
 }
