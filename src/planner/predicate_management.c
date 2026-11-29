@@ -22,6 +22,7 @@
 #include <utils/timestamp.h>
 #include <utils/builtins.h>
 #include <catalog/pg_type_d.h>
+#include <optimizer/optimizer.h>
 
 
 static float GetDistanceVal(Node *node);
@@ -128,6 +129,33 @@ GetDistanceVal(Node *node)
             return (float) value;
     }
     return 0;
+}
+
+/*
+ * IsDistanceValueToConstant reports whether clause has no numeric threshold
+ * argument and at least one argument that references no column -- see the
+ * header comment.
+ */
+extern bool
+IsDistanceValueToConstant(Node *clause)
+{
+    Oid oid;
+    List *args;
+    ListCell *arg;
+    float8 value;
+    bool hasConstantOperand = false;
+
+    if (!GetPredicateOidAndArgs(clause, &oid, &args))
+        return false;
+    foreach(arg, args)
+    {
+        Node *node = (Node *) lfirst(arg);
+        if (NumericConstValue(node, &value))
+            return false;
+        if (!contain_var_clause(node))
+            hasConstantOperand = true;
+    }
+    return hasConstantOperand;
 }
 
 /*
