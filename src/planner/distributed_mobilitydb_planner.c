@@ -277,7 +277,7 @@ distributed_mobilitydb_planner_internal(Query *parse, const char *query_string, 
         {
             /* Keep the original query string for later */
             distPlan->org_query_string = palloc((strlen(query_string) + 1 ) * sizeof (char));
-            strcpy(distPlan->org_query_string, replaceWord(toLower((char *)query_string), ";", " "));
+            strcpy(distPlan->org_query_string, StripTrailingSemicolons(toLower((char *)query_string)));
         }
         else
         {
