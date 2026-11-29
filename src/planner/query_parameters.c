@@ -25,9 +25,9 @@
 
 static void ExplainMainPredicate(PredicateType predicateType, PredicateInfo * predicateInfo,
                                  ExplainState *es, int indent_group);
-static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState *es, int indent_group);
+static int ExplainDistributedTables(STMultirelations *tablesList, ExplainState *es, int indent_group);
 static void ExplainReshufflingPlanInfo(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es,
-                                       int indent_group);
+                                       int indent_group, int pendingSpaces);
 
 /*
  * Explain the query parameters: distributed tables, tiling methods, distributed index, etc
@@ -63,9 +63,14 @@ extern void ExplainQueryParameters(DistributedSpatiotemporalQueryPlan *distPlan,
                              es, indent_group);
     }
 
-    ExplainDistributedTables(distPlan->tablesList, es, indent_group);
+    /* ExplainDistributedTables leaves the indentation of the line that
+     * would follow its own as pendingSpaces instead of writing it out ahead
+     * of time: only the reshuffling section continues at that position, so
+     * when it isn't shown nothing is left dangling in front of the next
+     * section's first line (e.g. "-> Query Plan:"). */
+    int pendingSpaces = ExplainDistributedTables(distPlan->tablesList, es, indent_group);
     if (IsReshufflingRequired(distPlan->strategies))
-        ExplainReshufflingPlanInfo(distPlan, es, indent_group);
+        ExplainReshufflingPlanInfo(distPlan, es, indent_group, pendingSpaces);
     ExplainCloseGroup("QueryParameters", "Query Parameters", true, es);
 }
 
@@ -103,7 +108,7 @@ static void ExplainMainPredicate(PredicateType predicateType, PredicateInfo * pr
  * are reported separately, below, in their own "Replicated (reference)
  * tables" line.
  */
-static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState *es, int indent_group)
+static int ExplainDistributedTables(STMultirelations *tablesList, ExplainState *es, int indent_group)
 {
     List *seenDistributedRelids = NIL;
     List *seenReferenceRelids = NIL;
@@ -151,7 +156,7 @@ static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState 
                          referenceOccurrences == 1 ? "" : "s");
     else
         appendStringInfo(es->str, "Replicated (reference) tables: 0\n");
-    appendStringInfoSpaces(es->str, es->indent * indent_group);
+    int pendingSpaces = es->indent * indent_group;
     ListCell *rangeTableCell = NULL;
     char * check = NULL;
     foreach(rangeTableCell, tablesList->tables)
@@ -177,6 +182,7 @@ static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState 
                 check = palloc((strlen(relname) + 1) * sizeof (char));
                 strcpy(check, relname);
             }
+            appendStringInfoSpaces(es->str, pendingSpaces);
             appendStringInfo(es->str, "-> Table: %s\n", relname);
             es->indent += indent_group;
 
@@ -188,10 +194,11 @@ static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState 
             appendStringInfoSpaces(es->str, es->indent * indent_group);
             appendStringInfo(es->str, "Number of tiles: %d\n",spatiotemporalTable->catalogTableInfo.numTiles);
             es->indent -= 2;
-            appendStringInfoSpaces(es->str, es->indent * indent_group);
+            pendingSpaces = es->indent * indent_group;
         }
     }
     ExplainCloseGroup("TablesInfo", "Distributed Tables Info", true, es);
+    return pendingSpaces;
 }
 
 /*
@@ -200,7 +207,7 @@ static void ExplainDistributedTables(STMultirelations *tablesList, ExplainState 
  * shown only when IsReshufflingRequired() is true.
  */
 static void ExplainReshufflingPlanInfo(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es,
-                                       int indent_group)
+                                       int indent_group, int pendingSpaces)
 {
     STMultirelation *stReshuffled = NULL;
     CitusRteNode *citusReshuffled = NULL;
@@ -211,7 +218,7 @@ static void ExplainReshufflingPlanInfo(DistributedSpatiotemporalQueryPlan *distP
         citusReshuffled = (CitusRteNode *)distPlan->reshuffledTable->rte;
     es->indent = 0;
     ExplainOpenGroup("Reshuffling", "Reshuffling", true, es);
-    appendStringInfoSpaces(es->str, es->indent * indent_group);
+    appendStringInfoSpaces(es->str, pendingSpaces + es->indent * indent_group);
     appendStringInfo(es->str, "-> Data Reshuffling:\n");
     es->indent += 6;
     appendStringInfoSpaces(es->str, es->indent * indent_group);
