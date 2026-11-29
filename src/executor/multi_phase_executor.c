@@ -85,7 +85,7 @@ static char *GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid 
 static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
 static char *ReplaceTopLevelSelectList(const char *query, const char *selectList);
 static STMultirelationCatalog *SegmentedCatalogForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
-static char *CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan);
+static char *CountAggregatesSelectList(DistributedSpatiotemporalQueryPlan *distPlan, char **extraColumns);
 static char *BuildDistinctRowCount(const char *keyedQuery, const char *selectList);
 static char *KeyedArmOrSelf(char *armText, const char *countKeys);
 
@@ -2160,14 +2160,22 @@ SegmentedCatalogForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid
 }
 
 /*
- * CountOnlyResultName returns the output column name of a query whose
- * entire result is a single row count -- count(*), or count() of a table's
- * own non-null row identifier -- with no GROUP BY, HAVING, DISTINCT,
- * ORDER BY, LIMIT/OFFSET, window function, set operation or CTE; NULL for
- * any other query shape.
+ * CountAggregatesSelectList handles a query whose entire result is one or
+ * more row counts -- any mix of count(*), count(col) and count(DISTINCT col)
+ * over plain columns -- with no GROUP BY, HAVING, DISTINCT, ORDER BY,
+ * LIMIT/OFFSET, window function, set operation or CTE. It returns the
+ * coordinator's select list over the de-duplicated rows (e.g. "count(*) AS
+ * count, count(DISTINCT dmdb_col_1) AS count") and sets *extraColumns to the
+ * columns each tile must return alongside the row identifiers (e.g.
+ * ", t.tripid AS dmdb_col_1"); NULL for any other query shape.
+ *
+ * A column whose value differs between the pieces of one original row --
+ * the table's spatiotemporal column itself, or its tile key -- is rejected:
+ * removing duplicate pieces by identifier only works for values every piece
+ * shares.
  */
 static char *
-CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan)
+CountAggregatesSelectList(DistributedSpatiotemporalQueryPlan *distPlan, char **extraColumns)
 {
     Query *parse = distPlan->query;
     if (parse == NULL || parse->commandType != CMD_SELECT || parse->groupClause != NIL ||
@@ -2176,45 +2184,78 @@ CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan)
         parse->hasWindowFuncs || parse->setOperations != NULL || parse->cteList != NIL)
         return NULL;
 
-    TargetEntry *countEntry = NULL;
+    StringInfo selectList = makeStringInfo();
+    StringInfo extra = makeStringInfo();
+    List *columnNames = NIL;   /* "alias.col" of each extra column, in dmdb_col_N order */
     ListCell *tlCell;
     foreach(tlCell, parse->targetList)
     {
         TargetEntry *te = (TargetEntry *) lfirst(tlCell);
         if (te->resjunk)
             continue;
-        if (countEntry != NULL)
+        if (!IsA(te->expr, Aggref))
             return NULL;
-        countEntry = te;
-    }
-    if (countEntry == NULL || !IsA(countEntry->expr, Aggref))
-        return NULL;
+        Aggref *aggref = (Aggref *) te->expr;
+        char *aggName = get_func_name(aggref->aggfnoid);
+        if (aggName == NULL || strcmp(aggName, "count") != 0 ||
+            aggref->aggfilter != NULL || aggref->aggorder != NIL)
+            return NULL;
 
-    Aggref *aggref = (Aggref *) countEntry->expr;
-    char *aggName = get_func_name(aggref->aggfnoid);
-    if (aggName == NULL || strcmp(aggName, "count") != 0 ||
-        aggref->aggdistinct != NIL || aggref->aggfilter != NULL || aggref->aggorder != NIL)
-        return NULL;
+        char *countArg = "*";
+        if (!aggref->aggstar)
+        {
+            if (list_length(aggref->args) != 1)
+                return NULL;
+            TargetEntry *argEntry = (TargetEntry *) linitial(aggref->args);
+            if (!IsA(argEntry->expr, Var))
+                return NULL;
+            Var *var = (Var *) argEntry->expr;
+            if (var->varlevelsup != 0 || var->varno < 1 || var->varno > list_length(parse->rtable))
+                return NULL;
+            RangeTblEntry *rte = rt_fetch(var->varno, parse->rtable);
+            if (rte->rtekind != RTE_RELATION || rte->eref == NULL)
+                return NULL;
+            STMultirelationCatalog *catalog = SegmentedCatalogForRelid(distPlan, rte->relid);
+            char *colName = get_attname(rte->relid, var->varattno, true);
+            if (catalog == NULL || colName == NULL ||
+                (catalog->distCol != NULL && strcmp(colName, catalog->distCol) == 0) ||
+                (catalog->tileKey != NULL && strcmp(colName, catalog->tileKey) == 0))
+                return NULL;
 
-    if (!aggref->aggstar)
-    {
-        if (list_length(aggref->args) != 1)
+            char *qualified = psprintf("%s.%s", quote_identifier(rte->eref->aliasname),
+                                       quote_identifier(colName));
+            int columnNumber = 0, position = 0;
+            ListCell *nameCell;
+            foreach(nameCell, columnNames)
+            {
+                position++;
+                if (strcmp((char *) lfirst(nameCell), qualified) == 0)
+                {
+                    columnNumber = position;
+                    break;
+                }
+            }
+            if (columnNumber == 0)
+            {
+                columnNames = lappend(columnNames, qualified);
+                columnNumber = list_length(columnNames);
+                appendStringInfo(extra, ", %s AS dmdb_col_%d", qualified, columnNumber);
+            }
+            countArg = psprintf("%sdmdb_col_%d", aggref->aggdistinct != NIL ? "DISTINCT " : "",
+                                columnNumber);
+        }
+        else if (aggref->aggdistinct != NIL)
             return NULL;
-        TargetEntry *argEntry = (TargetEntry *) linitial(aggref->args);
-        if (!IsA(argEntry->expr, Var))
-            return NULL;
-        Var *var = (Var *) argEntry->expr;
-        if (var->varlevelsup != 0 || var->varno < 1 || var->varno > list_length(parse->rtable))
-            return NULL;
-        RangeTblEntry *rte = rt_fetch(var->varno, parse->rtable);
-        if (rte->rtekind != RTE_RELATION)
-            return NULL;
-        char *groupCol = GroupColForRelid(distPlan, rte->relid);
-        char *colName = get_attname(rte->relid, var->varattno, true);
-        if (groupCol == NULL || colName == NULL || strcmp(groupCol, colName) != 0)
-            return NULL;
+
+        if (selectList->len > 0)
+            appendStringInfoString(selectList, ", ");
+        appendStringInfo(selectList, "count(%s) AS %s", countArg,
+                         quote_identifier(te->resname != NULL ? te->resname : "count"));
     }
-    return countEntry->resname != NULL ? countEntry->resname : "count";
+    if (selectList->len == 0)
+        return NULL;
+    *extraColumns = extra->data;
+    return selectList->data;
 }
 
 /*
@@ -2264,7 +2305,7 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
     ListCell *cell = NULL;
 
     /* A query whose whole result is a row count over shape-segmented tables
-     * (see CountOnlyResultName) can't be answered by adding up per-tile
+     * (see CountAggregatesSelectList) can't be answered by adding up per-tile
      * counts: each tile counts its own pieces, and one original row -- or,
      * in a join, one pair of rows -- can be reported by several pieces or
      * tiles. Instead every arm below projects the rows' identifiers
@@ -2277,10 +2318,11 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
      * combines them afterwards: UNION would merge two arms whose partial
      * values happen to be equal (e.g. 10 and 10) into a single row. */
     bool combinesPartialAggregates = list_length(distPlan->postProcessing->distfuns) > 0;
-    char *countResultName = CountOnlyResultName(distPlan);
-    char *countSelectList = countResultName != NULL ?
-        psprintf("count(*) AS %s", quote_identifier(countResultName)) : NULL;
-    char *countKeys = countResultName != NULL ? SegmentedKeyList(distPlan) : NULL;
+    char *countExtraColumns = NULL;
+    char *countSelectList = CountAggregatesSelectList(distPlan, &countExtraColumns);
+    char *countKeys = countSelectList != NULL ? SegmentedKeyList(distPlan) : NULL;
+    if (countKeys != NULL && countExtraColumns[0] != '\0')
+        countKeys = psprintf("%s%s", countKeys, countExtraColumns);
     bool countedDistinctRows = false;
     foreach(cell, distPlan->strategies)
     {
