@@ -117,7 +117,7 @@ AddTilingKey(STMultirelationCatalog tblCatalog, Alias *alias, Alias *otherAlias,
 
     resetStringInfo(tmp);
     appendStringInfo(tmp,"%s.%s", Var_Schema, tblCatalog.reshuffledTable);
-    return CStringGetDatum(replaceWord(replaceWord(spliced, relName, tmp->data), ";", " "));
+    return CStringGetDatum(StripTrailingSemicolons(replaceWord(spliced, relName, tmp->data)));
 }
 
 /* AddNonStRteTilingKey is AddTilingKey()'s counterpart for a plain Citus-distributed (non-spatiotemporal) relation. */
@@ -138,7 +138,7 @@ AddNonStRteTilingKey(Rte *tbl, Alias *alias ,char * query_string)
 
         resetStringInfo(tmp);
         appendStringInfo(tmp,"%s.%s", Var_Schema, citusRteNode->reshuffledTable);
-        return CStringGetDatum(replaceWord(replaceWord(spliced, relName, tmp->data), ";", " "));
+        return CStringGetDatum(StripTrailingSemicolons(replaceWord(spliced, relName, tmp->data)));
     }
     return 0;
 }
