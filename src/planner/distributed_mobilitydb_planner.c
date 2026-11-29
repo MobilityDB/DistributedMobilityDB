@@ -908,13 +908,19 @@ ProcessPredicateClause(DistributedSpatiotemporalQueryPlan *distPlan, Node *claus
              * NonColocation reshuffle (built to catch cross-tile matches)
              * can never contribute a row here. */
         }
-        else if (effectiveDiffCount > 1 || distPlan->tablesList->refCount == 0 ||
-            distPlan->tablesList->simCount >= 1)
+        else if (effectiveDiffCount > 1 || distPlan->tablesList->simCount >= 1 ||
+                 (distPlan->tablesList->refCount == 0 && effectiveLength > 1))
         {
             AddStrategy(distPlan, NonColocation);
         }
         else if (effectiveLength == 1)
         {
+            /* A single spatiotemporal table referenced once (plus, possibly,
+             * reference tables): the distance is measured against a
+             * constant or a replicated table, never against another
+             * distributed table, so each tile can evaluate the predicate on
+             * its own -- there is no second table for the NonColocation
+             * reshuffle to pair rows with. */
             AddStrategy(distPlan, PredicatePushDown);
         }
         if(distPlan->predicatesList->predicateType == DISTANCE)
