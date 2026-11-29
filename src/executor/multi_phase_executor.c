@@ -1861,7 +1861,15 @@ IndexReshuffledData(Rte *reshuffledTable, MultiPhaseExecutor *multiPhaseExecutor
                          Var_Schema, citusRteNode->reshuffledTable);
 
     }
+    /* The index usually exists already when a reshuffled table is reused;
+     * keep CREATE INDEX IF NOT EXISTS's "already exists, skipping" NOTICE
+     * out of the client output. client_min_messages is raised only for this
+     * statement and restored right after (or by transaction abort). */
+    int gucNestLevel = NewGUCNestLevel();
+    (void) set_config_option("client_min_messages", "warning", PGC_SUSET, PGC_S_SESSION,
+                             GUC_ACTION_SAVE, true, 0, false);
     spi_result = SPI_execute(val->data, false, 1);
+    AtEOXact_GUC(true, gucNestLevel);
     if (spi_result == SPI_OK_UTILITY)
     {
         multiPhaseExecutor->indexCreated = true;
