@@ -1,18 +1,21 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
 #include "postgres.h"
+#include <ctype.h>
 #include <utils/snapmgr.h>
 #include <utils/lsyscache.h>
 #include <executor/spi.h>
@@ -74,19 +77,47 @@ RearrangeTiles(Oid relid, int numTiles, char *reshuffledTable)
  * self-referential predicate and produced a malformed query once folded
  * into the caller's WHERE clause.
  */
+/*
+ * SpliceTileKeyCondition inserts condition ("WHERE a.tile_key = b.tile_key
+ * AND") in place of the WHERE keyword of the query level that declares
+ * relName/alias (see FindWhereOfRelationLevel), so a join written inside a
+ * CTE or subquery gets the condition in its own WHERE clause. Falls back to
+ * the first "where" in the text, the previous behavior, when that level
+ * can't be identified.
+ */
+static char *
+SpliceTileKeyCondition(char *query_string, const char *relName, const char *alias, const char *condition)
+{
+    char *lowered = pstrdup(query_string);
+    for (char *p = lowered; *p != '\0'; p++)
+        *p = tolower((unsigned char) *p);
+    char *where = (relName != NULL && alias != NULL) ?
+        FindWhereOfRelationLevel(lowered, relName, alias) : NULL;
+    if (where == NULL)
+        return replaceWord(query_string, "where", (char *) condition);
+    size_t whereOffset = where - lowered;
+    StringInfo result = makeStringInfo();
+    appendBinaryStringInfo(result, query_string, whereOffset);
+    appendStringInfoString(result, condition);
+    appendStringInfoString(result, query_string + whereOffset + strlen("where"));
+    return result->data;
+}
+
 Datum
 AddTilingKey(STMultirelationCatalog tblCatalog, Alias *alias, Alias *otherAlias, char * query_string)
 {
     StringInfo tmp = makeStringInfo();
-    StringInfo task_prep = makeStringInfo();
-    appendStringInfo(tmp,"%s.%s", Var_Schema, tblCatalog.reshuffledTable);
-    appendStringInfo(task_prep, "%s",replaceWord((char *)query_string,
-                                                 get_rel_name(tblCatalog.table_oid), tmp->data));
-
-    resetStringInfo(tmp);
+    char *relName = get_rel_name(tblCatalog.table_oid);
+    /* The tile_key condition is spliced in first, while the FROM item still
+     * carries the original table name it's located by; only then is that
+     * table swapped for its reshuffled copy. */
     appendStringInfo(tmp, "WHERE %s.%s = %s.%s AND", alias->aliasname, tblCatalog.tileKey,
                      otherAlias->aliasname, tblCatalog.tileKey);
-    return CStringGetDatum(replaceWord( replaceWord(task_prep->data,"where", tmp->data), ";", " "));
+    char *spliced = SpliceTileKeyCondition(query_string, relName, alias->aliasname, tmp->data);
+
+    resetStringInfo(tmp);
+    appendStringInfo(tmp,"%s.%s", Var_Schema, tblCatalog.reshuffledTable);
+    return CStringGetDatum(replaceWord(replaceWord(spliced, relName, tmp->data), ";", " "));
 }
 
 /* AddNonStRteTilingKey is AddTilingKey()'s counterpart for a plain Citus-distributed (non-spatiotemporal) relation. */
@@ -98,15 +129,16 @@ AddNonStRteTilingKey(Rte *tbl, Alias *alias ,char * query_string)
         CitusRteNode *citusRteNode = (CitusRteNode *)tbl->rte;
         RangeTblEntry * cell = (RangeTblEntry *) lfirst(citusRteNode->rangeTableCell);
         StringInfo tmp = makeStringInfo();
-        StringInfo task_prep = makeStringInfo();
-        appendStringInfo(tmp,"%s.%s", Var_Schema, citusRteNode->reshuffledTable);
-        appendStringInfo(task_prep, "%s",replaceWord((char *)query_string,
-                                                     get_rel_name(cell->relid), tmp->data));
-
-        resetStringInfo(tmp);
+        char *relName = get_rel_name(cell->relid);
+        /* Same order as AddTilingKey: splice the condition into the right
+         * query level first, then swap in the reshuffled table. */
         appendStringInfo(tmp, "WHERE %s.%s = %s.%s AND", cell->alias->aliasname, Var_Catalog_Tile_Key,
                          alias->aliasname, Var_Catalog_Tile_Key);
-        return CStringGetDatum(replaceWord( replaceWord(task_prep->data,"where", tmp->data), ";", " "));
+        char *spliced = SpliceTileKeyCondition(query_string, relName, cell->alias->aliasname, tmp->data);
+
+        resetStringInfo(tmp);
+        appendStringInfo(tmp,"%s.%s", Var_Schema, citusRteNode->reshuffledTable);
+        return CStringGetDatum(replaceWord(replaceWord(spliced, relName, tmp->data), ";", " "));
     }
     return 0;
 }

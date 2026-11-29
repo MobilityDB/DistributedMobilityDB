@@ -1,14 +1,16 @@
 /*****************************************************************************
  *
- * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management Within PostgreSQL
- * https://github.com/mbakli/DistributedMobilityDB
+ * DistributedMobilityDB - Large-Scale Spatial, Temporal, and Spatiotemporal Data Management on PostgreSQL and MobilityDB
+ * https://github.com/MobilityDB/DistributedMobilityDB
+ *
+ * Originally developed by Mohamed Bakli at https://github.com/mbakli/DistributedMobilityDB
  *
  * DistributedMobilityDB is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 2 of the License, or
  * (at your option) any later version.
  *
- * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>
+ * Copyright (c) 2020-2026 Mohamed Bakli <mohamed_bakli@hotmail.com>, <mohamed.bakli@ulb.be>
  *
  *****************************************************************************/
 
@@ -65,6 +67,16 @@ typedef struct Predicates
 
 /* Extracts the operator and distance threshold from a distance-predicate clause. */
 extern DistancePredicate *analyseDistancePredicate(Node *clause);
+
+/*
+ * True when clause (a distance operation) measures the distance from a
+ * column to a constant expression without any numeric threshold, e.g.
+ * ST_Distance(way, <point>) or nearestApproachDistance(trip, <point>) in an
+ * ORDER BY -- a distance value to rank rows by (nearest neighbors), not a
+ * distance predicate such as ST_DWithin(a, b, 100) or a column-to-column
+ * distance between two tables.
+ */
+extern bool IsDistanceValueToConstant(Node *clause);
 
 /* Looks up the pg_spatiotemporal_join_operations catalog tuple for a distance/intersection operator. */
 extern HeapTuple PgSpatiotemporalJoinOperationTupleViaCatalog(Oid operationId, bool distance);

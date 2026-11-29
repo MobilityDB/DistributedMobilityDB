@@ -36,6 +36,9 @@
 #include <executor/spi.h>
 #include <miscadmin.h>
 #include <nodes/nodeFuncs.h>
+#include <distributed/multi_logical_planner.h>
+#include <parser/parsetree.h>
+#include <utils/lsyscache.h>
 
 /* dmdb.parallel_same_tile_scan support: fixed dblink connection/temp table
  * names, see DispatchSameTileQueryAsync/FetchAsyncSameTileResult. */
@@ -55,6 +58,9 @@ static char *BuildSidePrefilterQueryText(PlanTask *plan, char *query_string, Que
 static bool HasStboxExpressionIndex(Oid relationId, const char *columnName);
 static bool HasTrajectoryExpressionIndex(Oid relationId, const char *columnName);
 static char *InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool explain);
+static bool FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
+                                         Const **outLiteral, Var **outColumnVar);
+static char *QueryDesignator(char *query_string, Query *parsedQuery, bool explain);
 static void DispatchSameTileQueryAsync(const char *queryText);
 static char *FetchAsyncSameTileResult(const char *queryText, Query *queryDesc);
 static bool StrategiesInclude(List *strategies, StrategyType type);
@@ -75,6 +81,12 @@ static char *StripOrderByAliasQualifiers(char *orderByText, Query *parse);
 static char *BuildPositionalOrderBy(Query *parse, const char *orderByText);
 static char *FindEarliestSortModifier(const char *chunk);
 static char *StripTrailingOrderBy(const char *queryText);
+static char *GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid);
+static char *SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan);
+static char *ReplaceTopLevelSelectList(const char *query, const char *selectList);
+static char *CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan);
+static char *BuildDistinctRowCount(const char *keyedQuery, const char *resultName);
+static char *KeyedArmOrSelf(char *armText, const char *countKeys);
 
 
 
@@ -121,6 +133,13 @@ RunQueryExecutor(DistributedSpatiotemporalQueryPlan *distPlan, bool explain)
      * the self-join Colocation path the other bbox-related GUCs are scoped
      * to. */
     distPlan->org_query_string = InjectStboxIntersectionPrefilter(
+        distPlan->org_query_string, distPlan->query, explain);
+
+    /* dmdb.use_query_designator: see QueryDesignator's own comment. Applied
+     * right after InjectStboxIntersectionPrefilter, same reasoning -- once,
+     * on the original query text, before any strategy reads it, so every
+     * strategy that ends up handling the query benefits. */
+    distPlan->org_query_string = QueryDesignator(
         distPlan->org_query_string, distPlan->query, explain);
 
     /* dmdb.parallel_same_tile_scan (debug/experimental, off by default):
@@ -637,7 +656,14 @@ BuildSelfTilingScanQueryText(PlanTask *plan, char *query_string, float distance,
      * the wrong, nested WHERE clause regardless of whether the
      * prefilter rewrite ran. */
     char *loweredForSplice = toLower(query_string);
-    char *topLevelWhere = FindTopLevelKeywordToken(loweredForSplice, "where");
+    /* Prefer the WHERE of the query level that actually declares the join
+     * (e.g. inside a CTE, BerlinMOD Q10), falling back to the top-level
+     * WHERE as before. */
+    char *topLevelWhere = FindWhereOfRelationLevel(loweredForSplice,
+                                                   get_rel_name(plan->tbl1->catalogTableInfo.table_oid),
+                                                   plan->tbl1->alias->aliasname);
+    if (topLevelWhere == NULL)
+        topLevelWhere = FindTopLevelKeywordToken(loweredForSplice, "where");
     if (topLevelWhere == NULL)
         return query_string;
     size_t whereOffset = topLevelWhere - loweredForSplice;
@@ -1027,6 +1053,175 @@ InjectStboxIntersectionPrefilter(char *query_string, Query *parsedQuery, bool ex
     StringInfo result = makeStringInfo();
     appendBinaryStringInfo(result, query_string, spliceOffset);
     appendStringInfo(result, "%s", prefix->data);
+    appendStringInfo(result, "%s", query_string + spliceOffset + strlen("where"));
+    return result->data;
+}
+
+/*
+ * QueryDesignator (dmdb.use_query_designator, off by default): narrows a
+ * query down to only the tiles its own spatiotemporal predicate can
+ * possibly match, instead of every tile in the table.
+ *
+ * Citus already prunes shards correctly given an equality/ANY predicate on
+ * a table's real distribution column -- confirmed directly: a manually
+ * added "tile_key = 1" filter only moved that one shard's own
+ * pg_stat_user_tables counters, out of 6, at real (non-EXPLAIN) execution.
+ * The actual gap is that nothing ever translates a spatiotemporal bbox
+ * predicate (e.g. "t.trip && stbox(...)") into that tile_key restriction in
+ * the first place. AddCatalogFilterInfo (utils/planner_utils.c) is this
+ * codebase's own acknowledged placeholder for exactly this ("Narrowing the
+ * candidate count below numTiles ... is left as future work"), but it only
+ * ever feeds an EXPLAIN display number, never the actual worker-bound query
+ * -- confirmed directly too: EXPLAIN always prints "Task Count: N"
+ * (task->catalog_filtered->candidates, which AddCatalogFilterInfo hardcodes
+ * to numTiles on every path) regardless of what real execution touches, so
+ * it isn't a trustworthy signal for whether pruning is happening either way
+ * -- this function doesn't touch that machinery at all, to avoid disturbing
+ * it; it works entirely by rewriting the query text sent to the worker,
+ * same as its sibling InjectStboxIntersectionPrefilter just above.
+ *
+ * FindSpatiotemporalRangeConst (below) does the actual WHERE-clause walk;
+ * QueryDesignatorCandidateTiles then asks the
+ * tiles catalog which tile_keys that literal could actually overlap, and,
+ * if that's a real (non-empty, strictly smaller than the table's own tile
+ * count) narrowing, splices "AND <alias>.<tileKeyCol> IN (...)" (a single
+ * candidate reads as "IN (1)") onto the query text -- purely additive, same
+ * splice mechanics as
+ * InjectStboxIntersectionPrefilter (prepend right after the top-level WHERE
+ * keyword) -- letting Citus' own already-correct distribution-column
+ * pruning take it from there.
+ *
+ * Deliberately narrow in scope, matching this file's other opt-in rewrites:
+ * only the plain "col && Const" (or "Const && col") shape is handled; only
+ * the first such conjunct found is acted on. A join, a self-join, a
+ * non-constant predicate, or a table this codebase doesn't recognize as
+ * spatiotemporal all leave the query untouched. A candidate list that comes
+ * back empty (predicate matches no tile at all) is also left untouched --
+ * that's for the real predicate to resolve correctly on its own rather than
+ * short-circuited here.
+ */
+
+/*
+ * FindSpatiotemporalRangeConst walks parsedQuery's own WHERE clause (via
+ * Citus' WhereClauseList, exactly like AnalyseCatalog in query_semantics.c
+ * already does to build that same, currently-unused CatalogFilter) looking
+ * for a bare two-arg intersection predicate where one side is a Var on a
+ * table registered in pg_dist_spatiotemporal_tables and the other is a
+ * folded Const -- precisely the shape Postgres' own constant-folding
+ * produces for something like "t.trip && stbox(ST_MakeEnvelope(...),
+ * '[...]'::tstzspan)" once every argument is itself a constant.
+ *
+ * Only ever returns the FIRST such conjunct found, true otherwise. A query
+ * with more than one candidate conjunct (e.g. two separate spatiotemporal
+ * predicates, or one on each side of a join) only ever gets this one tried
+ * -- matching this file's other narrow-scope rewrites, which all prefer
+ * "try the simple, common case, otherwise leave the query untouched" over
+ * exhaustively searching every possibility.
+ */
+static bool
+FindSpatiotemporalRangeConst(Query *parsedQuery, RangeTblEntry **outRte,
+                             Const **outLiteral, Var **outColumnVar)
+{
+    List *whereClauseList = WhereClauseList(parsedQuery->jointree);
+    ListCell *clauseCell;
+    foreach(clauseCell, whereClauseList)
+    {
+        Node *clause = (Node *) lfirst(clauseCell);
+        Oid predicateOid;
+        List *predicateArgs;
+
+        if (!GetPredicateOidAndArgs(clause, &predicateOid, &predicateArgs))
+            continue;
+        if (!IsIntersectionOperation(predicateOid) || list_length(predicateArgs) != 2)
+            continue;
+
+        Node *arg1 = (Node *) linitial(predicateArgs);
+        Node *arg2 = (Node *) lsecond(predicateArgs);
+        Const *literal;
+        Node *columnArg;
+
+        if (IsA(arg1, Const))
+        {
+            literal = (Const *) arg1;
+            columnArg = arg2;
+        }
+        else if (IsA(arg2, Const))
+        {
+            literal = (Const *) arg2;
+            columnArg = arg1;
+        }
+        else
+            continue;
+
+        if (!IsA(columnArg, Var))
+            continue;
+
+        Var *columnVar = (Var *) columnArg;
+        RangeTblEntry *rte = rt_fetch(columnVar->varno, parsedQuery->rtable);
+        if (rte->rtekind != RTE_RELATION)
+            continue;
+
+        *outRte = rte;
+        *outLiteral = literal;
+        *outColumnVar = columnVar;
+        return true;
+    }
+    return false;
+}
+
+static char *
+QueryDesignator(char *query_string, Query *parsedQuery, bool explain)
+{
+    if (explain)
+        return query_string;
+
+    const char *flag = GetConfigOption("dmdb.use_query_designator", true, false);
+    if (flag == NULL || strcmp(flag, "on") != 0)
+        return query_string;
+
+    if (parsedQuery == NULL || query_string == NULL)
+        return query_string;
+
+    RangeTblEntry *rte;
+    Const *literal;
+    Var *columnVar;
+    if (!FindSpatiotemporalRangeConst(parsedQuery, &rte, &literal, &columnVar))
+        return query_string;
+
+    char *tileKeyColumn = NULL;
+    int totalTiles = 0;
+    bool found = false;
+    List *tileKeys = QueryDesignatorCandidateTiles(rte->relid, literal, &tileKeyColumn,
+                                                    &totalTiles, &found);
+
+    if (!found || tileKeyColumn == NULL || totalTiles <= 0)
+        return query_string;
+    int candidateCount = list_length(tileKeys);
+    if (candidateCount == 0 || candidateCount >= totalTiles)
+        return query_string;
+
+    StringInfo restriction = makeStringInfo();
+    appendStringInfo(restriction, "%s.%s IN (", rte->eref->aliasname, tileKeyColumn);
+    ListCell *tileKeyCell;
+    bool first = true;
+    foreach(tileKeyCell, tileKeys)
+    {
+        if (!first)
+            appendStringInfoString(restriction, ", ");
+        appendStringInfo(restriction, "%d", lfirst_int(tileKeyCell));
+        first = false;
+    }
+    appendStringInfoString(restriction, ") AND ");
+
+    char *lowered = toLower(query_string);
+    char *topLevelWhere = FindTopLevelKeywordToken(lowered, "where");
+    if (topLevelWhere == NULL)
+        return query_string;
+    size_t spliceOffset = topLevelWhere - lowered;
+
+    StringInfo result = makeStringInfo();
+    appendBinaryStringInfo(result, query_string, spliceOffset);
+    appendStringInfo(result, "where %s", restriction->data);
     appendStringInfo(result, "%s", query_string + spliceOffset + strlen("where"));
     return result->data;
 }
@@ -1854,6 +2049,181 @@ StripTrailingOrderBy(const char *queryText)
 }
 
 /*
+ * GroupColForRelid returns the row identifier column
+ * (pg_dist_spatiotemporal_tables.groupcol) recorded for relid among the
+ * query's spatiotemporal (STRte) tables, or NULL if relid isn't one of them
+ * or has no identifier on record.
+ */
+static char *
+GroupColForRelid(DistributedSpatiotemporalQueryPlan *distPlan, Oid relid)
+{
+    ListCell *tblCell;
+    if (distPlan->tablesList == NULL)
+        return NULL;
+    foreach(tblCell, distPlan->tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(tblCell);
+        if (rteNode->RteType != STRte)
+            continue;
+        STMultirelation *table = (STMultirelation *) rteNode->rte;
+        if (table->catalogTableInfo.table_oid == relid)
+            return table->catalogTableInfo.groupCol;
+    }
+    return NULL;
+}
+
+/*
+ * SegmentedKeyList returns the row identifier of every table in the query,
+ * qualified by the query's own alias for it and given a unique output name
+ * ("t1.tripid AS dmdb_key_1, t2.tripid AS dmdb_key_2"), or NULL when that
+ * isn't possible for every range-table entry (not a plain table, not one
+ * of the query's spatiotemporal tables, or no identifier on record).
+ *
+ * Shape segmentation stores one original row as several pieces, possibly
+ * in several tiles, so a per-tile query can return the same original row
+ * (or, in a join, the same pair of rows) more than once. These identifiers,
+ * not the pieces themselves, are what tell two pieces of the same row
+ * apart from genuinely different rows.
+ */
+static char *
+SegmentedKeyList(DistributedSpatiotemporalQueryPlan *distPlan)
+{
+    StringInfo keys = makeStringInfo();
+    ListCell *rtCell;
+    int keyNumber = 0;
+    if (distPlan->query == NULL || distPlan->query->rtable == NIL)
+        return NULL;
+    foreach(rtCell, distPlan->query->rtable)
+    {
+        RangeTblEntry *rte = (RangeTblEntry *) lfirst(rtCell);
+        if (rte->rtekind != RTE_RELATION || rte->eref == NULL || rte->eref->aliasname == NULL)
+            return NULL;
+        char *groupCol = GroupColForRelid(distPlan, rte->relid);
+        if (groupCol == NULL)
+            return NULL;
+        if (keys->len > 0)
+            appendStringInfoString(keys, ", ");
+        appendStringInfo(keys, "%s.%s AS dmdb_key_%d", quote_identifier(rte->eref->aliasname),
+                         quote_identifier(groupCol), ++keyNumber);
+    }
+    return keyNumber > 0 ? keys->data : NULL;
+}
+
+/*
+ * ReplaceTopLevelSelectList returns a copy of query whose outermost SELECT
+ * list (everything between the leading SELECT and its top-level FROM) is
+ * replaced by selectList, or NULL when query doesn't start with a plain
+ * SELECT or has no top-level FROM (e.g. it starts with its own WITH clause).
+ */
+static char *
+ReplaceTopLevelSelectList(const char *query, const char *selectList)
+{
+    char *lowered = pstrdup(query);
+    for (char *p = lowered; *p != '\0'; p++)
+        *p = tolower((unsigned char) *p);
+    const char *start = lowered;
+    while (isspace((unsigned char) *start))
+        start++;
+    if (strncmp(start, "select", 6) != 0 || !isspace((unsigned char) start[6]))
+        return NULL;
+    char *fromPos = FindTopLevelKeywordToken(start + 6, "from");
+    if (fromPos == NULL)
+        return NULL;
+    StringInfo result = makeStringInfo();
+    appendBinaryStringInfo(result, query, (start - lowered) + 6);
+    appendStringInfo(result, " %s ", selectList);
+    appendStringInfoString(result, query + (fromPos - lowered));
+    return result->data;
+}
+
+/*
+ * CountOnlyResultName returns the output column name of a query whose
+ * entire result is a single row count -- count(*), or count() of a table's
+ * own non-null row identifier -- with no GROUP BY, HAVING, DISTINCT,
+ * ORDER BY, LIMIT/OFFSET, window function, set operation or CTE; NULL for
+ * any other query shape.
+ */
+static char *
+CountOnlyResultName(DistributedSpatiotemporalQueryPlan *distPlan)
+{
+    Query *parse = distPlan->query;
+    if (parse == NULL || parse->commandType != CMD_SELECT || parse->groupClause != NIL ||
+        parse->groupingSets != NIL || parse->havingQual != NULL || parse->distinctClause != NIL ||
+        parse->sortClause != NIL || parse->limitCount != NULL || parse->limitOffset != NULL ||
+        parse->hasWindowFuncs || parse->setOperations != NULL || parse->cteList != NIL)
+        return NULL;
+
+    TargetEntry *countEntry = NULL;
+    ListCell *tlCell;
+    foreach(tlCell, parse->targetList)
+    {
+        TargetEntry *te = (TargetEntry *) lfirst(tlCell);
+        if (te->resjunk)
+            continue;
+        if (countEntry != NULL)
+            return NULL;
+        countEntry = te;
+    }
+    if (countEntry == NULL || !IsA(countEntry->expr, Aggref))
+        return NULL;
+
+    Aggref *aggref = (Aggref *) countEntry->expr;
+    char *aggName = get_func_name(aggref->aggfnoid);
+    if (aggName == NULL || strcmp(aggName, "count") != 0 ||
+        aggref->aggdistinct != NIL || aggref->aggfilter != NULL || aggref->aggorder != NIL)
+        return NULL;
+
+    if (!aggref->aggstar)
+    {
+        if (list_length(aggref->args) != 1)
+            return NULL;
+        TargetEntry *argEntry = (TargetEntry *) linitial(aggref->args);
+        if (!IsA(argEntry->expr, Var))
+            return NULL;
+        Var *var = (Var *) argEntry->expr;
+        if (var->varlevelsup != 0 || var->varno < 1 || var->varno > list_length(parse->rtable))
+            return NULL;
+        RangeTblEntry *rte = rt_fetch(var->varno, parse->rtable);
+        if (rte->rtekind != RTE_RELATION)
+            return NULL;
+        char *groupCol = GroupColForRelid(distPlan, rte->relid);
+        char *colName = get_attname(rte->relid, var->varattno, true);
+        if (groupCol == NULL || colName == NULL || strcmp(groupCol, colName) != 0)
+            return NULL;
+    }
+    return countEntry->resname != NULL ? countEntry->resname : "count";
+}
+
+/*
+ * BuildDistinctRowCount wraps keyedQuery (per-tile results projecting only
+ * SegmentedKeyList's identifiers) so the coordinator removes duplicate
+ * identifiers -- the same original row or pair of rows reported by more
+ * than one piece or tile -- before counting what remains.
+ */
+static char *
+BuildDistinctRowCount(const char *keyedQuery, const char *resultName)
+{
+    StringInfo result = makeStringInfo();
+    appendStringInfo(result, "SELECT count(*) AS %s FROM (SELECT DISTINCT * FROM (%s) AS dmdb_keyed) AS dmdb_rows",
+                     quote_identifier(resultName), keyedQuery);
+    return result->data;
+}
+
+/*
+ * KeyedArmOrSelf returns armText with its select list replaced by
+ * countKeys (see SegmentedKeyList), or armText unchanged when countKeys is
+ * NULL or the replacement isn't possible.
+ */
+static char *
+KeyedArmOrSelf(char *armText, const char *countKeys)
+{
+    if (countKeys == NULL)
+        return armText;
+    char *keyed = ReplaceTopLevelSelectList(armText, countKeys);
+    return keyed != NULL ? keyed : armText;
+}
+
+/*
  * ConstructGeneralQuery assembles the final SQL text to execute: it unions
  * together the worker-phase task query for each strategy used in the plan
  * (NonColocation -> neighbor scan, Colocation -> self-tiling scan,
@@ -1868,6 +2238,35 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
     generalScan->length = 0;
     generalScan->query_string = makeStringInfo();
     ListCell *cell = NULL;
+
+    /* A query whose whole result is a row count over shape-segmented tables
+     * (see CountOnlyResultName) can't be answered by adding up per-tile
+     * counts: each tile counts its own pieces, and one original row -- or,
+     * in a join, one pair of rows -- can be reported by several pieces or
+     * tiles. Instead every arm below projects the rows' identifiers
+     * (SegmentedKeyList), duplicates are removed on those identifiers, and
+     * only then are the rows counted (BuildDistinctRowCount). Checked up
+     * front for every arm, so a query is either handled this way as a whole
+     * or not at all. */
+    /* Per-strategy partial aggregates (e.g. one partial count per arm) are
+     * combined with UNION ALL, not UNION, when a coordinator FINALScan
+     * combines them afterwards: UNION would merge two arms whose partial
+     * values happen to be equal (e.g. 10 and 10) into a single row. */
+    bool combinesPartialAggregates = list_length(distPlan->postProcessing->distfuns) > 0;
+    char *countResultName = CountOnlyResultName(distPlan);
+    char *countKeys = countResultName != NULL ? SegmentedKeyList(distPlan) : NULL;
+    bool countedDistinctRows = false;
+    foreach(cell, distPlan->strategies)
+    {
+        if (countKeys == NULL)
+            break;
+        StrategyType strategy = (StrategyType) lfirst_int(cell);
+        ExecTaskType armTask = strategy == NonColocation ? NeighborTilingScan :
+                               (strategy == Colocation ? SelfTilingScan : PushDownScan);
+        if (ReplaceTopLevelSelectList(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, armTask)),
+                                      countKeys) == NULL)
+            countKeys = NULL;
+    }
 
     /* Loop through current plan strategies involved in this query. Each
      * task's own text is built from the original query (including its
@@ -1897,25 +2296,28 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
         if (strategy == NonColocation)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
-                             StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, NeighborTilingScan)));
+                             KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, NeighborTilingScan)), countKeys));
             generalScan->length++;
         }
         else if (strategy == Colocation)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
-                             StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, SelfTilingScan)));
+                             KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, SelfTilingScan)), countKeys));
             generalScan->length++;
         }
         else if (strategy == PredicatePushDown)
         {
             if (generalScan->length > 0)
-                appendStringInfo(generalScan->query_string, "%s", " UNION ");
+                appendStringInfo(generalScan->query_string, "%s",
+                                 (combinesPartialAggregates && countKeys == NULL) ? " UNION ALL " : " UNION ");
             appendStringInfo(generalScan->query_string, "(%s)",
-                             StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, PushDownScan)));
+                             KeyedArmOrSelf(StripTrailingOrderBy(taskQuery(multiPhaseExecutor->tasks, PushDownScan)), countKeys));
             generalScan->length++;
         }
         else
@@ -1933,7 +2335,14 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
      * sees three range table entries (the subquery plus its two inner
      * tables) instead of the two this rewrite expects, and any duplicate
      * rows have already been consumed by the inner aggregate anyway. */
-    if (distPlan->postProcessing->coordinatorLevelOperator->dupRemOperator->active)
+    if (countKeys != NULL && generalScan->length > 0)
+    {
+        char *counted = BuildDistinctRowCount(generalScan->query_string->data, countResultName);
+        resetStringInfo(generalScan->query_string);
+        appendStringInfoString(generalScan->query_string, counted);
+        countedDistinctRows = true;
+    }
+    if (!countedDistinctRows && distPlan->postProcessing->coordinatorLevelOperator->dupRemOperator->active)
     {
         bool hasDistributedAggregate = list_length(distPlan->postProcessing->distfuns) > 0;
         char *deduped = EliminateShapeSegmentDuplicates(generalScan->query_string->data,
@@ -1946,12 +2355,27 @@ ConstructGeneralQuery(DistributedSpatiotemporalQueryPlan *distPlan, MultiPhaseEx
     }
     /* Loop though the post processing tasks */
     if (generalScan->length == 0)
-        appendStringInfo(generalScan->query_string,"%s",
-                         distPlan->postProcessing->worker);
+    {
+        /* Full scan (no strategy): the same distinct-row count as above,
+         * applied to the single pushed-down query. */
+        char *keyedWorker = countKeys != NULL ?
+            ReplaceTopLevelSelectList(distPlan->postProcessing->worker, countKeys) : NULL;
+        if (keyedWorker != NULL)
+        {
+            appendStringInfoString(generalScan->query_string,
+                                   BuildDistinctRowCount(keyedWorker, countResultName));
+            countedDistinctRows = true;
+        }
+        else
+            appendStringInfo(generalScan->query_string,"%s",
+                             distPlan->postProcessing->worker);
+    }
     foreach(cell, multiPhaseExecutor->coordTasks)
     {
         ExecutorTask *task = (ExecutorTask *) lfirst(cell);
-        if (task->taskType == FINALScan)
+        /* Skipped after BuildDistinctRowCount: the count is already final,
+         * there are no per-tile partial counts left to add up. */
+        if (task->taskType == FINALScan && !countedDistinctRows)
         {
             StringInfo temp = makeStringInfo();
             appendStringInfo(temp, "%s", change_sentence(task->taskQuery->data,

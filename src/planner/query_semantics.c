@@ -24,6 +24,7 @@
 #include <utils/builtins.h>
 #include <optimizer/optimizer.h>
 #include <executor/spi.h>
+#include <distributed/pg_dist_partition.h>
 #include "planner/query_semantics.h"
 #include "utils/planner_utils.h"
 #include "utils/helper_functions.h"
@@ -34,6 +35,7 @@ static char *BuildRecombinedFuncCall(const char *finalOp, const char *combinerOp
 static bool ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
                                 char **coreFuncName, char **coreFinalOp, char **coreCombinerOp,
                                 List **wrapperFuncNames);
+static bool SortClauseIsSafeGroupColOnly(Query *parse, STMultirelation *table, List *referenceTableRelids);
 
 /*
  * TargetEntryReferencesGroupCol reports whether te's expression is a plain
@@ -59,6 +61,86 @@ TargetEntryReferencesGroupCol(TargetEntry *te, Query *parse, STMultirelation *re
     char *varColName = get_attname(varRte->relid, var->varattno, false);
     return varColName != NULL &&
            strcasecmp(varColName, replicatedTable->catalogTableInfo.groupCol) == 0;
+}
+
+/*
+ * TargetEntryReferencesSafePassthroughColumn extends
+ * TargetEntryReferencesGroupCol to also accept a plain Var referencing ANY
+ * column of one of referenceTableRelids -- a Citus reference table joined
+ * against table, broadcast identically onto every one of table's own
+ * tiles/fragments (see RewriteSegmentedDistFuncCalls's own comment on
+ * gathering this list). Unlike table's own groupCol, a reference table's
+ * column carries no risk of reading a wrong per-fragment value: it isn't
+ * part of table's own segmented data at all, so any tile's own local copy
+ * of it already agrees with every other tile's. Used by
+ * RewriteSegmentedDistFuncCalls (SELECT list) and
+ * SortClauseIsSafeGroupColOnly (ORDER BY) to allow this passthrough in both
+ * places, the same way an explicit groupCol reference already was.
+ */
+static bool
+TargetEntryReferencesSafePassthroughColumn(TargetEntry *te, Query *parse,
+                                           STMultirelation *table, List *referenceTableRelids)
+{
+    if (TargetEntryReferencesGroupCol(te, parse, table))
+        return true;
+    if (!IsA(te->expr, Var))
+        return false;
+    Var *var = (Var *) te->expr;
+    RangeTblEntry *varRte = rt_fetch(var->varno, parse->rtable);
+    return list_member_oid(referenceTableRelids, varRte->relid);
+}
+
+/*
+ * SortClauseIsSafeGroupColOnly reports whether EVERY sort key in parse's own
+ * ORDER BY is a plain reference to table's groupCol (matching
+ * TargetEntryReferencesGroupCol's own definition of "safe pass-through"
+ * column) -- used by RewriteSegmentedDistFuncCalls to allow an ORDER BY
+ * through instead of unconditionally bailing out whenever one is present at
+ * all (see that function's own comment for the full reasoning): ORDER BY on
+ * the SAME column the rewrite already GROUPs BY on is always valid and
+ * unambiguous after the rewrite, unlike ORDER BY on any other/rewritten
+ * expression, which this still correctly rejects. Vacuously true when
+ * there's no ORDER BY at all (parse->sortClause == NIL).
+ *
+ * Deliberately checks ALL of parse->targetList, including resjunk entries:
+ * "ORDER BY tripid" where tripid isn't itself in the SELECT list is valid
+ * SQL -- Postgres parses that into a hidden, resjunk TargetEntry rather
+ * than a visible one, and that's exactly the shape this fix needs to
+ * recognize (confirmed directly: the query this fix was built for --
+ * "select numinstants(trip), length(trip) from trips_6t where vehicleid=1
+ * order by tripid" -- never projects tripid in its SELECT list at all).
+ *
+ * referenceTableRelids widens "safe" the same way
+ * TargetEntryReferencesSafePassthroughColumn does: a sort key referencing
+ * any column of a joined Citus reference table is just as safe as one
+ * referencing table's own groupCol, since a reference table's data is
+ * identical on every one of table's own tiles regardless of which
+ * fragment produced a given output row. Pass NIL when there's no
+ * reference-table join to consider (behaves exactly as before).
+ */
+static bool
+SortClauseIsSafeGroupColOnly(Query *parse, STMultirelation *table, List *referenceTableRelids)
+{
+    ListCell *sortCell;
+    foreach(sortCell, parse->sortClause)
+    {
+        SortGroupClause *sortGroupClause = (SortGroupClause *) lfirst(sortCell);
+        TargetEntry *matchedEntry = NULL;
+        ListCell *targetEntryCell;
+        foreach(targetEntryCell, parse->targetList)
+        {
+            TargetEntry *te = (TargetEntry *) lfirst(targetEntryCell);
+            if (te->ressortgroupref == sortGroupClause->tleSortGroupRef)
+            {
+                matchedEntry = te;
+                break;
+            }
+        }
+        if (matchedEntry == NULL ||
+            !TargetEntryReferencesSafePassthroughColumn(matchedEntry, parse, table, referenceTableRelids))
+            return false;
+    }
+    return true;
 }
 
 /*
@@ -146,8 +228,15 @@ ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
     {
         Var *var = (Var *) arg;
         RangeTblEntry *rte = rt_fetch(var->varno, rtable);
+        /* relid checked explicitly, not just the column name -- once
+         * RewriteSegmentedDistFuncCalls allowed a reference-table join
+         * alongside catalog's own table (see that function's own comment),
+         * a bare call over a JOINED table's own same-named column (e.g. a
+         * reference table that also happens to have a "trip" column) would
+         * otherwise be misidentified as a call over catalog's distCol. */
         char *argColName = get_attname(rte->relid, var->varattno, false);
-        if (argColName == NULL || strcasecmp(argColName, catalog->distCol) != 0)
+        if (rte->relid != catalog->table_oid ||
+            argColName == NULL || strcasecmp(argColName, catalog->distCol) != 0)
             return false;
 
         char *finalOp = LookupDistFuncFinalOp(funcName);
@@ -207,42 +296,134 @@ ExtractDistFuncCore(Node *expr, List *rtable, STMultirelationCatalog *catalog,
  * bails out (falls back to the pre-existing per-fragment-pushdown
  * behavior) in that case.
  *
- * Deliberately scoped to a single table with no join, and a target list
- * made up solely of bare distributed-function calls (plus, optionally, an
- * explicit groupCol reference) over that table's own spatiotemporal
- * column: that covers a bare distributed-function call over any
- * distributed table without the complexity of a general
- * arbitrary-target-list/join rewrite. Returns NULL when there's nothing to
- * rewrite (not a single-table query, table isn't segmented, no groupCol on
- * record, the target list isn't purely bare distfunc calls over that
- * column, or the query has no textual " from " to anchor on) -- the caller
- * should keep using the original query_string in that case.
+ * Scoped to exactly one shape-segmented spatiotemporal table, optionally
+ * joined against any number of Citus REFERENCE tables (fully replicated
+ * onto every node, e.g. `trips_6t JOIN vehicles_ref ON ...`) -- not a
+ * second genuinely-distributed/segmented table, which needs real
+ * cross-table reshuffling this rewrite doesn't do. A reference table's own
+ * data is identical on every one of the segmented table's tiles regardless of which fragment
+ * produced a given output row, so joining one in doesn't reintroduce the
+ * fragmentation problem this rewrite exists to fix -- the original FROM/
+ * WHERE text (including that join and any predicate against the reference
+ * table, e.g. `eIntersects(t.Trip, p.Geom)`) is carried through into the
+ * rewritten query completely unchanged, only the SELECT list and trailing
+ * clauses are touched. The target list itself must still be made up solely
+ * of bare distributed-function calls over the segmented table's own
+ * spatiotemporal column (plus, optionally, a plain reference to that
+ * table's own groupCol, OR to any column of a joined reference table --
+ * TargetEntryReferencesSafePassthroughColumn is what tells those apart from
+ * an unsafe reference). Any *other* plain column reference, or any other
+ * kind of second table, isn't something this rewrite knows how to handle
+ * safely, so it still bails out (falls back to the pre-existing
+ * per-fragment-pushdown behavior) in that case. Returns NULL when there's
+ * nothing to rewrite (no segmented spatiotemporal table found, more than
+ * one found, a joined table that isn't a genuine reference table, no
+ * groupCol on record, the target list isn't purely bare distfunc calls/safe
+ * passthrough columns, or the query has no textual " from " to anchor on)
+ * -- the caller should keep using the original query_string in that case.
  */
 extern char *
 RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirelations *tablesList,
                               char **explainNotesOut, char **postProcessingNotesOut)
 {
-    if (tablesList == NULL || tablesList->length != 1)
+    if (tablesList == NULL || tablesList->length == 0)
         return NULL;
 
     /*
      * tablesList->tables holds Rte wrappers (see general/rte.h), tagged by
-     * RteType, not STMultirelation directly -- a plain Citus table or a
-     * local (non-distributed) table produces the very same list shape.
-     * Only STRte actually wraps an STMultirelation with tiling catalog
-     * info; anything else has nothing for this rewrite to key off.
+     * RteType. Exactly one STRte -- the shape-segmented spatiotemporal
+     * table this rewrite recombines -- is required; every OTHER table in
+     * the query must be a genuinely-replicated Citus reference table
+     * (CitusRte, partitionMethod not hash/range -- same test
+     * ExplainDistributedTables (query_parameters.c) uses to identify one).
+     * A reference table is broadcast identically onto every one of the
+     * segmented table's own tiles, so joining against one doesn't
+     * reintroduce the fragmentation problem this rewrite exists to fix;
+     * any OTHER kind of second table -- a second STRte (ambiguous which
+     * one a bare call refers to), a genuinely hash/range-distributed
+     * CitusRte, or a plain LocalRte -- needs handling this rewrite doesn't
+     * have, so this still bails out rather than risk silently mishandling it.
      */
-    Rte *rteNode = (Rte *) linitial(tablesList->tables);
-    if (rteNode->RteType != STRte)
+    STMultirelation *table = NULL;
+    List *referenceTableRelids = NIL;
+    ListCell *rteCell;
+    foreach(rteCell, tablesList->tables)
+    {
+        Rte *rteNode = (Rte *) lfirst(rteCell);
+        if (rteNode->RteType == STRte)
+        {
+            if (table != NULL)
+                return NULL;
+            table = (STMultirelation *) rteNode->rte;
+        }
+        else if (rteNode->RteType == CitusRte)
+        {
+            CitusRteNode *citusRte = (CitusRteNode *) rteNode->rte;
+            if (citusRte->partitionMethod == DISTRIBUTE_BY_HASH ||
+                citusRte->partitionMethod == DISTRIBUTE_BY_RANGE)
+                return NULL;
+            referenceTableRelids = lappend_oid(referenceTableRelids,
+                                               ((RangeTblEntry *) lfirst(citusRte->rangeTableCell))->relid);
+        }
+        else
+        {
+            return NULL;
+        }
+    }
+    if (table == NULL)
         return NULL;
 
-    STMultirelation *table = (STMultirelation *) rteNode->rte;
     STMultirelationCatalog *catalog = &table->catalogTableInfo;
     if (!catalog->segmentation || catalog->groupCol == NULL)
         return NULL;
 
+    /*
+     * groupColAlias qualifies catalog->groupCol in the constructed GROUP
+     * BY below with the segmented table's own query alias (e.g. "t" for
+     * "FROM trips_6t t") -- an unqualified groupCol name was fine when this
+     * rewrite only ever saw one table, but now that a reference-table join
+     * can put a second table in scope, an unqualified name risks
+     * "ambiguous column" if that reference table happens to have a
+     * same-named column of its own. Scans parse->rtable directly (not
+     * rteNode->alias from the loop above, which is RangeTblEntry->alias
+     * and NULL whenever the query gave this table no explicit alias) --
+     * eref->aliasname is always populated, defaulting to the bare table
+     * name in that case, consistent with every other qualification this
+     * function builds.
+     */
+    char *groupColAlias = NULL;
+    ListCell *rtableCell;
+    foreach(rtableCell, parse->rtable)
+    {
+        RangeTblEntry *candidateRte = (RangeTblEntry *) lfirst(rtableCell);
+        if (candidateRte->relid == catalog->table_oid)
+        {
+            groupColAlias = candidateRte->eref != NULL ? candidateRte->eref->aliasname : NULL;
+            break;
+        }
+    }
+    if (groupColAlias == NULL)
+        return NULL;
+
     StringInfo selectList = makeStringInfo();
     StringInfo explainNotes = makeStringInfo();
+    /*
+     * groupByExtra collects every REFERENCE-table passthrough column
+     * (table.column, matching selectList's own qualification) found in the
+     * target list, alongside catalog->groupCol itself in the final GROUP
+     * BY -- not just catalog->groupCol alone. A single trip can legitimately
+     * match more than one distinct reference-table row (e.g. a trip
+     * crossing several of points_ref's own points), and grouping by
+     * groupCol alone would collapse all of THOSE rows into one, silently
+     * discarding every point but one, exactly the kind of silent data loss
+     * this whole file exists to avoid. Grouping by the passthrough columns
+     * too keeps each distinct match its own row, while the recombined
+     * dist-func value stays correct regardless (it depends only on
+     * groupCol, already a plain functional dependency once groupCol is
+     * fixed). The segmented table's own groupCol column itself is never
+     * added here -- it's already the base GROUP BY key below.
+     */
+    StringInfo groupByExtra = makeStringInfo();
     List *postProcessingFuncNames = NIL;
     bool foundAny = false;
 
@@ -254,28 +435,51 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
             continue;
 
         /*
-         * A plain reference to the table's own group column, projected
+         * A plain reference to a "safe passthrough" column -- table's own
+         * groupCol, or any column of a joined reference table -- projected
          * explicitly alongside a distributed-function call rather than
-         * relying on some implicit projection, is passed through as-is
-         * -- GROUP BY doesn't require its key to be projected at all, so
-         * this rewrite never adds groupCol to the SELECT list on its own;
-         * it only appears in the output if the caller's own target list
+         * relying on some implicit projection, is passed through as-is.
+         * GROUP BY doesn't require its key to be projected at all, so this
+         * rewrite never adds groupCol to the SELECT list on its own; it
+         * only appears in the output if the caller's own target list
          * already asked for it, in whatever position/alias they used. Any
          * *other* plain column reference isn't something this rewrite
-         * knows how to group by safely, so it bails out.
+         * knows how to handle safely, so it bails out. Table-qualified in
+         * the rebuilt SELECT list (unlike groupCol's old unqualified
+         * emission) to stay unambiguous now that a reference-table join can
+         * put more than one table in scope.
          */
         if (IsA(targetEntry->expr, Var))
         {
+            if (!TargetEntryReferencesSafePassthroughColumn(targetEntry, parse, table, referenceTableRelids))
+                return NULL;
+
             Var *var = (Var *) targetEntry->expr;
             RangeTblEntry *varRte = rt_fetch(var->varno, parse->rtable);
             char *varColName = get_attname(varRte->relid, var->varattno, false);
-            if (varColName == NULL || strcasecmp(varColName, catalog->groupCol) != 0)
+            /* varRte->eref->aliasname, NOT get_rel_name(varRte->relid) --
+             * core (the FROM/WHERE text below) is copied VERBATIM from the
+             * original query_string, which qualifies every column by
+             * whatever alias that query itself used (e.g. "t"/"v"/"p" in
+             * "FROM trips_6t t, vehicles_ref v, ..."), not the bare table
+             * name; eref->aliasname is always populated (defaults to the
+             * bare table name when the query used none), so this matches
+             * either way. Using get_rel_name here instead would silently
+             * break on any query that actually aliased its tables. */
+            char *varTableName = varRte->eref != NULL ? varRte->eref->aliasname : NULL;
+            if (varColName == NULL || varTableName == NULL)
                 return NULL;
 
             if (selectList->len > 0)
                 appendStringInfoString(selectList, ", ");
-            appendStringInfo(selectList, "%s as %s", catalog->groupCol,
-                             targetEntry->resname != NULL ? targetEntry->resname : catalog->groupCol);
+            appendStringInfo(selectList, "%s.%s as %s", varTableName, varColName,
+                             targetEntry->resname != NULL ? targetEntry->resname : varColName);
+
+            if (varRte->relid != catalog->table_oid)
+            {
+                appendStringInfoString(groupByExtra, ", ");
+                appendStringInfo(groupByExtra, "%s.%s", varTableName, varColName);
+            }
             continue;
         }
 
@@ -381,60 +585,118 @@ RewriteSegmentedDistFuncCalls(Query *parse, const char *query_string, STMultirel
     size_t fromOffset = fromKeyword - lowered;
 
     /*
-     * ORDER BY/HAVING can reference the *original*, un-rewritten expression
-     * (e.g. "ORDER BY length(trip)"), which would need the same rewriting
+     * HAVING can reference the *original*, un-rewritten expression (e.g.
+     * "HAVING length(trip) > 100"), which would need the same rewriting
      * treatment as the SELECT list to remain valid against the new GROUP
      * BY -- safer to bail out and let the caller fall back to the
      * pre-existing (imperfect but non-erroring) per-fragment pushdown than
      * to risk emitting broken or silently-wrong SQL by trying to patch an
-     * arbitrary ORDER BY/HAVING expression via text substitution.
+     * arbitrary HAVING expression via text substitution.
      */
     char *loweredTail = lowered + fromOffset;
-    if (FindKeywordToken(loweredTail, "order by") != NULL || FindKeywordToken(loweredTail, "having") != NULL)
+    if (FindKeywordToken(loweredTail, "having") != NULL)
+        return NULL;
+
+    /*
+     * ORDER BY is handled the same cautious way, EXCEPT for one safe,
+     * common case this used to reject outright: ordering by the table's own
+     * groupCol (e.g. "ORDER BY tripid") -- the exact column this rewrite
+     * already GROUPs BY on, so it stays valid and unambiguous no matter how
+     * the SELECT-list expressions themselves got rewritten. Any OTHER sort
+     * key (referencing a rewritten dist-func expression, or any other plain
+     * column) still bails out exactly as before -- SortClauseIsSafeGroupColOnly
+     * is what tells the two apart. Reproduced directly: "select
+     * numinstants(trip), length(trip) from trips_6t where vehicleid=1 order
+     * by tripid" used to skip this rewrite purely because it had an ORDER
+     * BY at all, silently returning one row per tile-fragment (each with a
+     * partial, wrong numinstants/length) instead of one true row per trip.
+     */
+    char *orderByToken = FindKeywordToken(loweredTail, "order by");
+    if (orderByToken != NULL && !SortClauseIsSafeGroupColOnly(parse, table, referenceTableRelids))
         return NULL;
 
     /*
      * LIMIT/OFFSET don't reference columns, so relocating them is safe:
      * GROUP BY must come before them, not after -- find the earliest of
-     * the two (if any) in the tail and split there, so the rewritten query
-     * becomes "... FROM ... WHERE ... GROUP BY groupcol LIMIT/OFFSET ..."
-     * instead of appending GROUP BY unconditionally at the very end, which
-     * produced invalid SQL ("... LIMIT 2 GROUP BY tripid" -> syntax error).
+     * the two (if any) and split there, so the rewritten query becomes
+     * "... FROM ... WHERE ... GROUP BY groupcol [ORDER BY ...] LIMIT/OFFSET
+     * ..." (valid SQL clause order) instead of appending GROUP BY
+     * unconditionally at the very end, which produced invalid SQL ("...
+     * LIMIT 2 GROUP BY tripid" -> syntax error). When ORDER BY is present
+     * (and already confirmed safe above), LIMIT/OFFSET is searched only
+     * AFTER it, and the ORDER BY clause itself is extracted as its own
+     * piece so it can be repositioned after GROUP BY but before LIMIT/
+     * OFFSET, exactly where valid SQL requires it.
      */
-    char *splitPos = NULL;
     const char *boundaryMarkers[] = { "limit", "offset" };
-    for (int i = 0; i < 2; i++)
-    {
-        char *found = FindKeywordToken(loweredTail, boundaryMarkers[i]);
-        if (found != NULL && (splitPos == NULL || found < splitPos))
-            splitPos = found;
-    }
-
     char *core;
+    char *orderByText = "";
     char *suffix;
-    if (splitPos != NULL)
+    if (orderByToken != NULL)
     {
-        size_t coreLen = splitPos - loweredTail;
+        size_t coreLen = orderByToken - loweredTail;
         core = palloc(coreLen + 1);
         memcpy(core, query_string + fromOffset, coreLen);
         core[coreLen] = '\0';
-        suffix = pstrdup(query_string + fromOffset + coreLen);
+
+        char *splitPos = NULL;
+        for (int i = 0; i < 2; i++)
+        {
+            char *found = FindKeywordToken(orderByToken, boundaryMarkers[i]);
+            if (found != NULL && (splitPos == NULL || found < splitPos))
+                splitPos = found;
+        }
+
+        size_t orderByOffset = orderByToken - lowered;
+        if (splitPos != NULL)
+        {
+            size_t orderByLen = splitPos - orderByToken;
+            orderByText = palloc(orderByLen + 1);
+            memcpy(orderByText, query_string + orderByOffset, orderByLen);
+            orderByText[orderByLen] = '\0';
+            suffix = pstrdup(query_string + orderByOffset + orderByLen);
+        }
+        else
+        {
+            orderByText = pstrdup(query_string + orderByOffset);
+            suffix = "";
+        }
     }
     else
     {
-        core = pstrdup(query_string + fromOffset);
-        suffix = "";
+        char *splitPos = NULL;
+        for (int i = 0; i < 2; i++)
+        {
+            char *found = FindKeywordToken(loweredTail, boundaryMarkers[i]);
+            if (found != NULL && (splitPos == NULL || found < splitPos))
+                splitPos = found;
+        }
+
+        if (splitPos != NULL)
+        {
+            size_t coreLen = splitPos - loweredTail;
+            core = palloc(coreLen + 1);
+            memcpy(core, query_string + fromOffset, coreLen);
+            core[coreLen] = '\0';
+            suffix = pstrdup(query_string + fromOffset + coreLen);
+        }
+        else
+        {
+            core = pstrdup(query_string + fromOffset);
+            suffix = "";
+        }
     }
 
     /* Strip a trailing ";"/whitespace from whichever piece ends up last, so the constructed query stays valid SQL. */
-    char *last = (suffix[0] != '\0') ? suffix : core;
+    char *last = (suffix[0] != '\0') ? suffix : (orderByText[0] != '\0' ? orderByText : core);
     size_t lastLen = strlen(last);
     while (lastLen > 0 && (last[lastLen - 1] == ';' || isspace((unsigned char) last[lastLen - 1])))
         last[--lastLen] = '\0';
 
     StringInfo newQuery = makeStringInfo();
-    appendStringInfo(newQuery, "select %s %s group by %s %s",
-                     selectList->data, core, catalog->groupCol, suffix);
+    appendStringInfo(newQuery, "select %s %s group by %s.%s%s %s %s",
+                     selectList->data, core, groupColAlias, catalog->groupCol,
+                     groupByExtra->data, orderByText, suffix);
     if (explainNotesOut != NULL)
         *explainNotesOut = explainNotes->data;
     if (postProcessingNotesOut != NULL && postProcessingFuncNames != NIL)
