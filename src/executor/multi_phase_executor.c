@@ -1892,7 +1892,7 @@ EliminateShapeSegmentDuplicates(char *query_string, bool hasDistributedAggregate
     if (hasDistributedAggregate)
         return NULL;
 
-    char *innerQuery = replaceWord(query_string, ";", " ");
+    char *innerQuery = StripTrailingSemicolons(query_string);
     StringInfo dedupedQuery = makeStringInfo();
     appendStringInfo(dedupedQuery, "SELECT DISTINCT * FROM (%s) AS dedup_result", innerQuery);
     return dedupedQuery->data;
