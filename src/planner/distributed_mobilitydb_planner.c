@@ -14,7 +14,6 @@
  *
  *****************************************************************************/
 
-#include <liblwgeom.h>
 #include "distributed/distributed_planner.h"
 #include "planner/query_semantics.h"
 #include "distributed/multi_executor.h"
@@ -278,7 +277,7 @@ distributed_mobilitydb_planner_internal(Query *parse, const char *query_string, 
         {
             /* Keep the original query string for later */
             distPlan->org_query_string = palloc((strlen(query_string) + 1 ) * sizeof (char));
-            strcpy(distPlan->org_query_string, replaceWord(toLower((char *)query_string), ";", " "));
+            strcpy(distPlan->org_query_string, StripTrailingSemicolons(toLower((char *)query_string)));
         }
         else
         {
@@ -908,13 +907,19 @@ ProcessPredicateClause(DistributedSpatiotemporalQueryPlan *distPlan, Node *claus
              * NonColocation reshuffle (built to catch cross-tile matches)
              * can never contribute a row here. */
         }
-        else if (effectiveDiffCount > 1 || distPlan->tablesList->refCount == 0 ||
-            distPlan->tablesList->simCount >= 1)
+        else if (effectiveDiffCount > 1 || distPlan->tablesList->simCount >= 1 ||
+                 (distPlan->tablesList->refCount == 0 && effectiveLength > 1))
         {
             AddStrategy(distPlan, NonColocation);
         }
         else if (effectiveLength == 1)
         {
+            /* A single spatiotemporal table referenced once (plus, possibly,
+             * reference tables): the distance is measured against a
+             * constant or a replicated table, never against another
+             * distributed table, so each tile can evaluate the predicate on
+             * its own -- there is no second table for the NonColocation
+             * reshuffle to pair rows with. */
             AddStrategy(distPlan, PredicatePushDown);
         }
         if(distPlan->predicatesList->predicateType == DISTANCE)

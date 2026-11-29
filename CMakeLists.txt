@@ -130,12 +130,6 @@ if(PROJ_INCLUDE_DIRS)
     message(STATUS "POSTGIS_PROJ_VERSION: ${POSTGIS_PROJ_VERSION}")
 endif()
 
-# liblwgeom.h (used for GBOX) is PostGIS' own internal header and is not
-# shipped by any postgresql-*-postgis-3 package -- see
-# third_party/postgis-lwgeom/README.md for why a copy is vendored directly
-# in this repo instead of requiring a manual host-wide install step.
-include_directories(SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/third_party/postgis-lwgeom/liblwgeom")
-
 #-------------------
 # add the MobilityDB link
 #-------------------

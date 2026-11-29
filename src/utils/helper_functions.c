@@ -20,6 +20,17 @@
 #include <utils/builtins.h>
 #include <executor/spi.h>
 
+/* StripTrailingSemicolons removes only the trailing ';'/whitespace -- see the header comment. */
+extern char *
+StripTrailingSemicolons(const char *query)
+{
+    char *result = pstrdup(query);
+    size_t len = strlen(result);
+    while (len > 0 && (result[len - 1] == ';' || isspace((unsigned char) result[len - 1])))
+        result[--len] = '\0';
+    return result;
+}
+
 /* DatumToString renders datum as a palloc'd C string via typeoid's output function. */
 extern char *
 DatumToString(Datum datum, Oid typeoid)

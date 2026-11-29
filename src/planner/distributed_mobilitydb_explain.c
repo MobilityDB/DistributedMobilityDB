@@ -71,7 +71,8 @@ static void ExplainSegmentedRewrite(DistributedSpatiotemporalQueryPlan *distPlan
 static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es,
                              int indent_group, Query *query, int cursorOptions, IntoClause *into,
                              const char *queryString, ParamListInfo params, QueryEnvironment *queryEnv);
-static void ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group);
+static void ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group,
+                                  int headerSpaces);
 static void ExplainOneTask(ExecutorTask *task, STMultirelation *base, ExplainState *es, int indent_group);
 static char * NormalizeWhitespace(const char *text);
 static void AppendFormattedQueryText(StringInfo str, int baseIndent, const char *label,
@@ -652,9 +653,11 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
 
     if (list_length(distPlan->strategies) > 0)
     {
-        appendStringInfoSpaces(es->str, es->indent * indent_group);
+        /* Passed down rather than written out here: it belongs in front of
+         * every task header, not only the first one. */
+        int headerSpaces = es->indent * indent_group;
         es->indent -= indent_group;
-        ExplainPlanStrategies(distPlan, es, indent_group + 2);
+        ExplainPlanStrategies(distPlan, es, indent_group + 2, headerSpaces);
     }
     else
     {
@@ -708,7 +711,8 @@ static void ExplainQueryPlan(DistributedSpatiotemporalQueryPlan *distPlan, Expla
  * tile stands in for all `candidates` tiles that would actually run.
  */
 static void
-ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group)
+ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState *es, int indent_group,
+                      int headerSpaces)
 {
     MultiPhaseExecutor *multiPhaseExecutor = RunQueryExecutor(distPlan, true);
     ListCell *cell = NULL;
@@ -738,7 +742,7 @@ ExplainPlanStrategies(DistributedSpatiotemporalQueryPlan *distPlan, ExplainState
          * from the identical baseline regardless of how many tasks came
          * before it or which internal branch each one took. */
         int savedIndent = es->indent;
-        appendStringInfoSpaces(es->str, es->indent * indent_group + 2);
+        appendStringInfoSpaces(es->str, headerSpaces + es->indent * indent_group + 2);
         appendStringInfo(es->str, "-> %s:\n", DatumGetCString(GetTaskType(task)));
         appendStringInfoSpaces(es->str, es->indent * indent_group + 8);
         appendStringInfo(es->str, "Task Count: %d\n", task->catalog_filtered->candidates);
