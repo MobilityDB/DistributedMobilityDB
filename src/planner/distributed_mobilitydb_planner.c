@@ -14,7 +14,6 @@
  *
  *****************************************************************************/
 
-#include <liblwgeom.h>
 #include "distributed/distributed_planner.h"
 #include "planner/query_semantics.h"
 #include "distributed/multi_executor.h"
